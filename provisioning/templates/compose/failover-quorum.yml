@@ -1,0 +1,68 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  failover-etcd:
+    cap_drop:
+      - ALL
+    cpus: 0.5
+    environment:
+      ETCD_ADVERTISE_CLIENT_URLS: https://${FAILOVER_BIND_IP:?Set the member LAN address}:52379
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: '1000'
+      ETCD_CERT_FILE: /tls/server.crt
+      ETCD_CLIENT_CERT_AUTH: 'true'
+      ETCD_DATA_DIR: /data
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://${FAILOVER_BIND_IP}:52380
+      ETCD_INITIAL_CLUSTER: ${FAILOVER_ETCD_MEMBERS:?Set the named etcd voters}
+      ETCD_INITIAL_CLUSTER_TOKEN: ${FAILOVER_ETCD_TOKEN:?Set the unique cluster token}
+      ETCD_KEY_FILE: /tls/server.key
+      ETCD_LISTEN_CLIENT_URLS: https://0.0.0.0:2379
+      ETCD_LISTEN_PEER_URLS: https://0.0.0.0:2380
+      ETCD_LOG_LEVEL: warn
+      ETCD_NAME: ${HOSTNAME}
+      ETCD_PEER_CERT_ALLOWED_CN: ${FAILOVER_ETCD_PEER_NAMES:?Set the etcd peer common names}
+      ETCD_PEER_CERT_FILE: /tls/peer.crt
+      ETCD_PEER_CLIENT_CERT_AUTH: 'true'
+      ETCD_PEER_KEY_FILE: /tls/peer.key
+      ETCD_PEER_TRUSTED_CA_FILE: /tls/peer-ca.crt
+      ETCD_QUOTA_BACKEND_BYTES: '67108864'
+      ETCD_TRUSTED_CA_FILE: /tls/client-ca.crt
+    healthcheck:
+      interval: 10s
+      retries: 5
+      test: [CMD, /usr/local/bin/etcdctl, '--endpoints=https://127.0.0.1:2379', --cacert=/tls/client-ca.crt, --cert=/tls/health.crt, --key=/tls/health.key, endpoint, health]
+      timeout: 5s
+    image: gcr.io/etcd-development/etcd:v3.6.16@sha256:b29d816b546a1966fe7034a33b34e231fa98c47ce4d2883f70b0555020b22132
+    labels:
+      docker.stack: failover-quorum
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: failover-etcd
+      wud.watch: 'false'
+    mem_limit: 192m
+    memswap_limit: 192m
+    networks:
+      - default
+    ports:
+      - ${FAILOVER_BIND_IP}:52379:2379
+      - ${FAILOVER_BIND_IP}:52380:2380
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: ${FAILOVER_UID_GID:?Set the file owner's numeric UID and GID}
+    volumes:
+      - bind:
+          create_host_path: false
+        source: ${FAILOVER_ROOT:?Set the private member directory}/data
+        target: /data
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${FAILOVER_ROOT}/tls
+        target: /tls
+        type: bind

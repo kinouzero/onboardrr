@@ -1,0 +1,261 @@
+networks:
+  default:
+    internal: true
+
+services:
+  core:
+    cpus: 1.0
+    depends_on:
+      ferretdb:
+        condition: service_healthy
+    environment:
+      KOMODO_CONFIG_PATHS: /config
+      KOMODO_DATABASE_ADDRESS: ferretdb:27017
+      KOMODO_DATABASE_PASSWORD_FILE: /run/recovery/db-password
+      KOMODO_DATABASE_USERNAME: ${KOMODO_STANDBY_DB_USER}
+      KOMODO_DISABLE_INIT_RESOURCES: 'true'
+      KOMODO_DISABLE_USER_REGISTRATION: 'true'
+      KOMODO_HOST: http://core:9120
+      KOMODO_JWT_SECRET_FILE: /run/recovery/jwt
+      KOMODO_LOCAL_AUTH: 'false'
+      KOMODO_OIDC_ENABLED: 'false'
+      KOMODO_WEBHOOK_SECRET_FILE: /run/recovery/webhook
+    healthcheck:
+      interval: 5s
+      retries: 8
+      test: [CMD, curl, -fsS, 'http://127.0.0.1:9120/']
+      timeout: 3s
+    image: ghcr.io/moghtech/komodo-core:2.3.4@sha256:9318a0ab4ac9f67c6960099135ca57c7edeba7a172d6548cb1f6999f3bf866ef
+    init: true
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.icon: sh-komodo
+      wud.display.name: komodo-standby-core
+      wud.watch: 'false'
+    mem_limit: 512m
+    networks:
+      - default
+    profiles:
+      - recovery
+    restart: 'no'
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/bootstrap/db-password
+        target: /run/recovery/db-password
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/bootstrap/jwt
+        target: /run/recovery/jwt
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/bootstrap/webhook
+        target: /run/recovery/webhook
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/keys
+        target: /config/keys
+        type: bind
+
+  ferretdb:
+    cpus: 1.5
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      FERRETDB_LISTEN_ADDR: 0.0.0.0:27017
+      FERRETDB_POSTGRESQL_URL: postgres://${KOMODO_STANDBY_DB_USER:?Set the standby database user}@postgres:5432/postgres?sslmode=disable
+      FERRETDB_STATE_DIR: /state
+      FERRETDB_TELEMETRY: disable
+      PGPASSFILE: /run/recovery/pgpass
+    image: ghcr.io/ferretdb/ferretdb:2.7.0@sha256:578732cbe23ca5fcc4437c0730ac1a160cfa093dec76bc762b7a50d914dc13bb
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.icon: sh-mongodb
+      wud.display.name: komodo-standby-ferretdb
+      wud.watch: 'false'
+    mem_limit: 768m
+    networks:
+      - default
+    profiles:
+      - recovery
+    restart: 'no'
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/bootstrap/pgpass
+        target: /run/recovery/pgpass
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: false
+        source: ${KOMODO_STANDBY_GENERATION:?Set the verified and restored generation directory}/ferretdb
+        target: /state
+        type: bind
+
+  postgres:
+    cpus: 2.0
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD_FILE: /run/recovery/db-password
+      POSTGRES_USER: ${KOMODO_STANDBY_DB_USER}
+    healthcheck:
+      interval: 5s
+      retries: 12
+      test: [CMD, pg_isready, -U, '${KOMODO_STANDBY_DB_USER}', -d, postgres]
+      timeout: 3s
+    image: ghcr.io/ferretdb/postgres-documentdb:17-0.107.0-ferretdb-2.7.0@sha256:262a4f489983e102c8dcabda3753044e92cc0373629d6527ce3202394125370f
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.icon: sh-postgresql
+      wud.display.name: komodo-standby-postgres
+      wud.watch: 'false'
+    mem_limit: 2g
+    networks:
+      - default
+    profiles:
+      - recovery
+    restart: 'no'
+    shm_size: 256m
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/bootstrap/db-password
+        target: /run/recovery/db-password
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: false
+        source: ${KOMODO_STANDBY_GENERATION:?Set the verified and restored generation directory}/postgres
+        target: /var/lib/postgresql/data
+        type: bind
+
+  standby-admission:
+    cap_drop:
+      - ALL
+    command:
+      - python3
+      - -B
+      - ${KOMODO_ADMISSION_DIR:?Set the private standby authority directory}/admission_gate.py
+      - ${KOMODO_ADMISSION_DIR:?Set the private standby authority directory}/standby-gate.json
+    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.name: standby-admission
+      wud.watch: 'false'
+    mem_limit: 64m
+    network_mode: host
+    profiles:
+      - recovery
+    read_only: true
+    restart: 'no'
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_ADMISSION_DIR:?Set the private standby authority directory}
+        target: ${KOMODO_ADMISSION_DIR:?Set the private standby authority directory}
+        type: bind
+
+  standby-socket:
+    cap_drop:
+      - ALL
+    command:
+      - haproxy
+      - -f
+      - /usr/local/etc/haproxy/haproxy.cfg
+    depends_on:
+      standby-admission:
+        condition: service_started
+    environment:
+      KOMODO_ADMISSION_ENDPOINT: ${KOMODO_ADMISSION_ENDPOINT:?Set the private bridge admission endpoint}
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.name: standby-socket
+      wud.watch: 'false'
+    networks:
+      - default
+    profiles:
+      - recovery
+    read_only: true
+    restart: 'no'
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: false
+        source: ${KOMODO_STANDBY_ROOT:?Set the standby root}/lan-relay
+        target: /shared
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/komodo-standby-socket.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind
+
+  standby-tls:
+    cap_drop:
+      - ALL
+    command:
+      - --entrypoints.standby.address=:10443
+      - --entrypoints.health.address=127.0.0.1:19092
+      - --ping=true
+      - --ping.entrypoint=health
+      - --providers.file.directory=/etc/traefik/ingress/standby-backend/dynamic
+    healthcheck:
+      interval: 5s
+      retries: 6
+      test: [CMD, wget, --spider, -q, 'http://127.0.0.1:19092/ping']
+      timeout: 2s
+    image: traefik:v3.8.0@sha256:080f52f1ac2e7f8803e456861c6435f37fb4291522bf1b8db7d65f99626775cf
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.icon: sh-traefik
+      wud.display.name: standby-tls
+      wud.watch: 'false'
+    networks:
+      - default
+    profiles:
+      - recovery
+    read_only: true
+    restart: 'no'
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_INGRESS:?Set the local standby ingress directory}/dynamic
+        target: /etc/traefik/ingress/dynamic
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_INGRESS:?Set the local standby ingress directory}/standby-backend
+        target: /etc/traefik/ingress/standby-backend
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_STANDBY_INGRESS:?Set the local standby ingress directory}/tls
+        target: /etc/traefik/ingress/tls
+        type: bind

@@ -1,0 +1,42 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  authentik-logical-relay:
+    cap_drop:
+      - ALL
+    cpus: 0.25
+    environment:
+      AUTHENTIK_LOGICAL_REPLICA_FIRST_CIDR: ${AUTHENTIK_LOGICAL_REPLICA_FIRST_CIDR:?Set the first wired replica address}
+      AUTHENTIK_LOGICAL_REPLICA_SECOND_CIDR: ${AUTHENTIK_LOGICAL_REPLICA_SECOND_CIDR:?Set the second wired replica address}
+    healthcheck:
+      interval: 15s
+      retries: 3
+      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 4s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 64m
+    networks:
+      default:
+        ipv4_address: ${AUTHENTIK_LOGICAL_RELAY_IP:?Set the preapproved Docker relay address}
+    ports:
+      - ${HOST_IP}:46433:5432
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/authentik-logical-publisher.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind

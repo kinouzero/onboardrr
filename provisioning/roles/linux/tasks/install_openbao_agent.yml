@@ -36,51 +36,7 @@
       register: onboardrr_agent_configuration
       no_log: true
 
-    - name: Create the host's local Compose workspace
-      ansible.builtin.file:
-        path: "{{ onboardrr_agent_compose_file | dirname }}"
-        state: directory
-        follow: false
-
-    - name: Inspect the current secrets Compose manifest
-      ansible.builtin.stat:
-        path: "{{ onboardrr_agent_compose_file }}"
-        follow: false
-      register: onboardrr_secrets_manifest
-
-    - name: Verify that the secrets Compose manifest is private
-      ansible.builtin.assert:
-        that:
-          - onboardrr_secrets_manifest.stat.isreg
-          - onboardrr_secrets_manifest.stat.uid == onboardrr_account[1] | int
-          - onboardrr_secrets_manifest.stat.mode == '0600'
-        quiet: true
-      when: onboardrr_secrets_manifest.stat.exists
-
-    - name: Read the current secrets Compose manifest
-      ansible.builtin.slurp:
-        src: "{{ onboardrr_agent_compose_file }}"
-      register: onboardrr_secrets_source
-      when: onboardrr_secrets_manifest.stat.exists
-      no_log: true
-
-    - name: Install the host-specific OpenBao Agent Compose
-      vars:
-        onboardrr_secrets_current: "{{ onboardrr_secrets_source.content | default('e30=') | b64decode | from_yaml }}"
-        onboardrr_secrets_agents: "{{ lookup('ansible.builtin.template', 'openbao-agent.compose.yaml.j2') | from_yaml }}"
-      ansible.builtin.copy:
-        content: >-
-          {{ (onboardrr_secrets_current | combine(onboardrr_secrets_agents, recursive=true)
-               | combine({'services': onboardrr_secrets_current.services | combine(onboardrr_secrets_agents.services)})
-               | to_nice_yaml(indent=2, sort_keys=false, width=4096))
-             if 'openbao' in onboardrr_secrets_current.services | default({})
-             else lookup('ansible.builtin.template', 'openbao-agent.compose.yaml.j2') }}
-        dest: "{{ onboardrr_agent_compose_file }}"
-        mode: "0600"
-        follow: false
-      diff: false
-
-    - name: Find the same agent under its previous project name
+    - name: Find the agent in the local baseline project
       ansible.builtin.command:
         argv:
           - docker
@@ -88,113 +44,191 @@
           - unix:///var/run/docker.sock
           - ps
           - --all
-          - --no-trunc
-          - --format
-          - "{% raw %}{{.ID}} {{.Names}}{% endraw %}"
           - --filter
-          - "name=^/{{ onboardrr_agent_name }}(-previous)?$"
+          - "name=^/{{ onboardrr_agent_name }}$"
           - --filter
-          - "label=com.docker.compose.project={{ onboardrr_agent_previous_project }}"
+          - label=com.docker.compose.project=baseline
           - --filter
           - "label=com.docker.compose.service={{ onboardrr_agent_name }}"
-      register: onboardrr_previous_project_agent
+          - --filter
+          - "label=com.docker.compose.project.config_files={{ onboardrr_home }}/.docker/compose/compose.baseline.yml"
+          - --quiet
+      register: onboardrr_baseline_agent
       changed_when: false
-      failed_when: onboardrr_previous_project_agent.rc != 0 or onboardrr_previous_project_agent.stdout_lines | length > 1
 
-    - name: Move the agent to the secrets project
+    - name: Refresh the agent that belongs to the baseline project
+      ansible.builtin.command:
+        argv: [docker, --host, "unix:///var/run/docker.sock", restart, "{{ onboardrr_baseline_agent.stdout }}"]
+      when: onboardrr_baseline_agent.stdout != ''
+      changed_when: onboardrr_agent_configuration.changed
+
+    - name: Install the bootstrap agent before the local baseline is deployed
+      when: onboardrr_baseline_agent.stdout == ''
       block:
-        - name: Move the old agent name aside
-          ansible.builtin.command:
-            argv: [docker, --host, "unix:///var/run/docker.sock", rename, "{{ onboardrr_previous_agent_id }}", "{{ onboardrr_agent_name }}-previous"]
-          register: onboardrr_previous_project_rename
-          when: onboardrr_previous_agent_id != '' and not onboardrr_previous_agent_archived
-
-        - name: Stop the old agent before starting its replacement
-          ansible.builtin.command:
-            argv: [docker, --host, "unix:///var/run/docker.sock", stop, "{{ onboardrr_previous_agent_id }}"]
-          when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
-
-        - name: Start or refresh the OpenBao Agent
-          ansible.builtin.command:
-            argv: "{{ ['env', '-u', 'URL_BAO', '-u', 'DOCKER_HOSTNAME', '-u', 'HOST_IP', '-u', 'DOCKER_API_PORT',
-                       'docker', '--host', 'unix:///var/run/docker.sock', 'compose', '--ansi', 'never',
-                       '--project-name', 'secrets',
-                       '--env-file', onboardrr_openbao_directory ~ '/compose.env',
-                       '--file', onboardrr_agent_compose_file, 'up', '--no-deps', '--wait', '--wait-timeout', '45']
-                       + (['--force-recreate'] if onboardrr_agent_configuration.changed else []) + [onboardrr_agent_name] }}"
-          environment:
-            COMPOSE_REMOVE_ORPHANS: "false"
-          register: onboardrr_agent_container
-          changed_when: onboardrr_agent_container.stderr is search('Started|Created|Recreated')
-
-        - name: Wait for OpenBao Agent to render its files
-          ansible.builtin.wait_for:
-            path: "{{ onboardrr_agent_directory }}/{{ onboardrr_agent_output }}/{{ item }}"
-            state: present
-            timeout: 90
-          loop: "{{ onboardrr_agent_files }}"
-
-        - name: Check permissions on rendered files
-          ansible.builtin.stat:
-            path: "{{ onboardrr_agent_directory }}/{{ onboardrr_agent_output }}/{{ item }}"
+        - name: Create the host's local Compose workspace
+          ansible.builtin.file:
+            path: "{{ onboardrr_agent_compose_file | dirname }}"
+            state: directory
             follow: false
-            get_checksum: false
-            get_mime: false
-            get_attributes: false
-          loop: "{{ onboardrr_agent_files }}"
-          register: onboardrr_agent_rendered
 
-        - name: Verify that rendered files are private
+        - name: Inspect the current secrets Compose manifest
+          ansible.builtin.stat:
+            path: "{{ onboardrr_agent_compose_file }}"
+            follow: false
+          register: onboardrr_secrets_manifest
+
+        - name: Verify that the secrets Compose manifest is private
           ansible.builtin.assert:
             that:
-              - item.stat.isreg | default(false)
-              - item.stat.uid == onboardrr_account[1] | int
-              - item.stat.mode == '0600'
-              - item.stat.size > 0
+              - onboardrr_secrets_manifest.stat.isreg
+              - onboardrr_secrets_manifest.stat.uid == onboardrr_account[1] | int
+              - onboardrr_secrets_manifest.stat.mode == '0600'
             quiet: true
-          loop: "{{ onboardrr_agent_rendered.results }}"
-          loop_control:
-            label: "{{ item.item }}"
-      rescue:
-        - name: Restore the previous agent if the migration failed
-          when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
+          when: onboardrr_secrets_manifest.stat.exists
+
+        - name: Read the current secrets Compose manifest
+          ansible.builtin.slurp:
+            src: "{{ onboardrr_agent_compose_file }}"
+          register: onboardrr_secrets_source
+          when: onboardrr_secrets_manifest.stat.exists
+          no_log: true
+
+        - name: Install the host-specific OpenBao Agent Compose
+          vars:
+            onboardrr_secrets_current: "{{ onboardrr_secrets_source.content | default('e30=') | b64decode | from_yaml }}"
+            onboardrr_secrets_agents: >-
+              {{ {'name': 'secrets', 'services': onboardrr_openbao_bootstrap_services}
+                 | combine({'networks': {'openbao': {'external': true,
+                      'name': onboardrr_openbao_internal_endpoint.network}}}
+                    if onboardrr_openbao_internal_endpoint else {}) }}
+          ansible.builtin.copy:
+            content: >-
+              {{ (onboardrr_secrets_current | combine(onboardrr_secrets_agents, recursive=true)
+                   | combine({'services': onboardrr_secrets_current.services | combine(onboardrr_secrets_agents.services)}))
+                 | to_nice_yaml(indent=2, sort_keys=false, width=4096)
+                 if 'openbao' in onboardrr_secrets_current.services | default({})
+                 else onboardrr_secrets_agents | to_nice_yaml(indent=2, sort_keys=false, width=4096) }}
+            dest: "{{ onboardrr_agent_compose_file }}"
+            mode: "0600"
+            follow: false
+          diff: false
+
+        - name: Find the same agent under its previous project name
+          ansible.builtin.command:
+            argv:
+              - docker
+              - --host
+              - unix:///var/run/docker.sock
+              - ps
+              - --all
+              - --no-trunc
+              - --format
+              - "{% raw %}{{.ID}} {{.Names}}{% endraw %}"
+              - --filter
+              - "name=^/{{ onboardrr_agent_name }}(-previous)?$"
+              - --filter
+              - "label=com.docker.compose.project={{ onboardrr_agent_previous_project }}"
+              - --filter
+              - "label=com.docker.compose.service={{ onboardrr_agent_name }}"
+          register: onboardrr_previous_project_agent
+          changed_when: false
+          failed_when: onboardrr_previous_project_agent.rc != 0 or onboardrr_previous_project_agent.stdout_lines | length > 1
+
+        - name: Move the agent to the secrets project
           block:
-            - name: Find the replacement created by the secrets project
+            - name: Move the old agent name aside
               ansible.builtin.command:
-                argv:
-                  - docker
-                  - --host
-                  - unix:///var/run/docker.sock
-                  - ps
-                  - --all
-                  - --quiet
-                  - --filter
-                  - "name=^/{{ onboardrr_agent_name }}$"
-                  - --filter
-                  - label=com.docker.compose.project=secrets
-                  - --filter
-                  - "label=com.docker.compose.service={{ onboardrr_agent_name }}"
-              register: onboardrr_failed_agent_replacement
-              changed_when: false
+                argv: [docker, --host, "unix:///var/run/docker.sock", rename, "{{ onboardrr_previous_agent_id }}", "{{ onboardrr_agent_name }}-previous"]
+              register: onboardrr_previous_project_rename
+              when: onboardrr_previous_agent_id != '' and not onboardrr_previous_agent_archived
 
-            - name: Remove the failed replacement
+            - name: Stop the old agent before starting its replacement
               ansible.builtin.command:
-                argv: [docker, --host, "unix:///var/run/docker.sock", rm, --force, "{{ onboardrr_failed_agent_replacement.stdout }}"]
-              when: onboardrr_failed_agent_replacement.stdout != ''
+                argv: [docker, --host, "unix:///var/run/docker.sock", stop, "{{ onboardrr_previous_agent_id }}"]
+              when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
 
-            - name: Restore the previous container name
+            - name: Start or refresh the OpenBao Agent
               ansible.builtin.command:
-                argv: [docker, --host, "unix:///var/run/docker.sock", rename, "{{ onboardrr_previous_agent_id }}", "{{ onboardrr_agent_name }}"]
+                argv: "{{ ['env', '-u', 'URL_BAO', '-u', 'DOCKER_HOSTNAME', '-u', 'HOST_IP', '-u', 'DOCKER_API_PORT',
+                           'docker', '--host', 'unix:///var/run/docker.sock', 'compose', '--ansi', 'never',
+                           '--project-name', 'secrets',
+                           '--env-file', onboardrr_openbao_directory ~ '/compose.env',
+                           '--file', onboardrr_agent_compose_file, 'up', '--no-deps', '--wait', '--wait-timeout', '45']
+                           + (['--force-recreate'] if onboardrr_agent_configuration.changed else []) + [onboardrr_agent_name] }}"
+              environment:
+                COMPOSE_REMOVE_ORPHANS: "false"
+              register: onboardrr_agent_container
+              changed_when: onboardrr_agent_container.stderr is search('Started|Created|Recreated')
 
-            - name: Restart the previous agent
-              ansible.builtin.command:
-                argv: [docker, --host, "unix:///var/run/docker.sock", start, "{{ onboardrr_previous_agent_id }}"]
+          rescue:
+            - name: Restore the previous agent if the migration failed
+              when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
+              block:
+                - name: Find the replacement created by the secrets project
+                  ansible.builtin.command:
+                    argv:
+                      - docker
+                      - --host
+                      - unix:///var/run/docker.sock
+                      - ps
+                      - --all
+                      - --quiet
+                      - --filter
+                      - "name=^/{{ onboardrr_agent_name }}$"
+                      - --filter
+                      - label=com.docker.compose.project=secrets
+                      - --filter
+                      - "label=com.docker.compose.service={{ onboardrr_agent_name }}"
+                  register: onboardrr_failed_agent_replacement
+                  changed_when: false
 
-        - name: Report the failed agent deployment
-          ansible.builtin.fail:
-            msg: "Could not deploy {{ onboardrr_agent_name }} under the secrets project ({{ ansible_failed_task.name }})."
+                - name: Remove the failed replacement
+                  ansible.builtin.command:
+                    argv: [docker, --host, "unix:///var/run/docker.sock", rm, --force, "{{ onboardrr_failed_agent_replacement.stdout }}"]
+                  when: onboardrr_failed_agent_replacement.stdout != ''
 
-    - name: Remove the previous container after verifying the replacement
-      ansible.builtin.command:
-        argv: [docker, --host, "unix:///var/run/docker.sock", rm, "{{ onboardrr_previous_agent_id }}"]
-      when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
+                - name: Restore the previous container name
+                  ansible.builtin.command:
+                    argv: [docker, --host, "unix:///var/run/docker.sock", rename, "{{ onboardrr_previous_agent_id }}", "{{ onboardrr_agent_name }}"]
+
+                - name: Restart the previous agent
+                  ansible.builtin.command:
+                    argv: [docker, --host, "unix:///var/run/docker.sock", start, "{{ onboardrr_previous_agent_id }}"]
+
+            - name: Report the failed agent deployment
+              ansible.builtin.fail:
+                msg: "Could not deploy {{ onboardrr_agent_name }} under the secrets project ({{ ansible_failed_task.name }})."
+
+        - name: Remove the previous container after verifying the replacement
+          ansible.builtin.command:
+            argv: [docker, --host, "unix:///var/run/docker.sock", rm, "{{ onboardrr_previous_agent_id }}"]
+          when: onboardrr_previous_agent_archived or onboardrr_previous_project_rename is changed
+
+    - name: Wait for OpenBao Agent to render its files
+      ansible.builtin.wait_for:
+        path: "{{ onboardrr_agent_directory }}/{{ onboardrr_agent_output }}/{{ item }}"
+        state: present
+        timeout: 90
+      loop: "{{ onboardrr_agent_files }}"
+
+    - name: Check permissions on rendered files
+      ansible.builtin.stat:
+        path: "{{ onboardrr_agent_directory }}/{{ onboardrr_agent_output }}/{{ item }}"
+        follow: false
+        get_checksum: false
+        get_mime: false
+        get_attributes: false
+      loop: "{{ onboardrr_agent_files }}"
+      register: onboardrr_agent_rendered
+
+    - name: Verify that rendered files are private
+      ansible.builtin.assert:
+        that:
+          - item.stat.isreg | default(false)
+          - item.stat.uid == onboardrr_account[1] | int
+          - item.stat.mode == '0600'
+          - item.stat.size > 0
+        quiet: true
+      loop: "{{ onboardrr_agent_rendered.results }}"
+      loop_control:
+        label: "{{ item.item }}"

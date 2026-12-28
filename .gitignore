@@ -8,3 +8,18 @@ __pycache__/
 /dist/
 /.coverage
 /.coverage.*
+
+# Keep site-specific recovery data private, including new files and local credentials.
+/infrastructure/*
+!/infrastructure/README.md
+!/infrastructure/onboard/
+/infrastructure/onboard/*
+!/infrastructure/onboard/.env.example
+!/infrastructure/onboard/compose.yaml
+!/infrastructure/onboard/haproxy.cfg
+!/infrastructure/onboard/README.md
+!/infrastructure/openbao-snapshot/
+/infrastructure/openbao-snapshot/*
+!/infrastructure/openbao-snapshot/policy.hcl
+!/infrastructure/openbao-snapshot/snapshot.py
+!/infrastructure/openbao-snapshot/test_snapshot.py

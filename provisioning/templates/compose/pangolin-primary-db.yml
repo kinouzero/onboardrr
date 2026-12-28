@@ -1,0 +1,50 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  postgres-recovery:
+    cpus: 1.5
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - 'set -eu
+
+        data_dir=/home/postgres/pgdata/pgdata
+
+        test -s "$$data_dir/PG_VERSION"
+
+        exec /usr/lib/postgresql/17/bin/postgres -D "$$data_dir" -c cluster_name=pangolin-zero-recovery -c wal_level=logical -c max_slot_wal_keep_size=2GB -c listen_addresses=''*'' -c unix_socket_directories=/tmp -c shared_preload_libraries='''' -c shared_buffers=64MB -c maintenance_work_mem=64MB -c max_wal_size=192MB -c checkpoint_timeout=90s -c max_connections=35 -c log_statement=none
+
+        '
+    healthcheck:
+      interval: 5s
+      retries: 12
+      start_period: 12s
+      test: [CMD, /usr/lib/postgresql/17/bin/pg_isready, -h, /tmp, -U, postgres]
+      timeout: 4s
+    image: docker.io/timescale/timescaledb-ha:pg17.12-ts2.32.1-oss@sha256:173a89c4e2915b2c85daf4394b87210451a3fc83b4a5efa5e89196bc46ce727e
+    labels:
+      docker.stack: pangolin
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 4600m
+    memswap_limit: 4600m
+    networks:
+      default:
+        mac_address: ${PANGOLIN_DATABASE_MAC:-}
+    ports:
+      - ${PANGOLIN_WRITER_BIND_IP:?Set the writer LAN address}:46432:5432
+    restart: always
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    user: postgres
+    volumes:
+      - postgres-recovery:/home/postgres/pgdata
+
+volumes:
+  postgres-recovery:
+    external: true
+    name: ${PANGOLIN_WRITER_VOLUME:?Set the existing primary data volume}

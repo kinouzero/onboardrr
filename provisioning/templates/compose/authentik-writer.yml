@@ -1,0 +1,67 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  authentik-admission:
+    cap_drop:
+      - ALL
+    command:
+      - python3
+      - -B
+      - /admission/admission_gate.py
+      - /admission/authentik.json
+    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 64m
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTHENTIK_ADMISSION_DIR:?Set the dedicated Authentik admission directory}
+        target: /admission
+        type: bind
+
+  authentik-writer:
+    cap_drop:
+      - ALL
+    depends_on:
+      authentik-admission:
+        condition: service_started
+    healthcheck:
+      interval: 15s
+      retries: 3
+      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 4s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 64m
+    networks:
+      default:
+        ipv4_address: ${AUTHENTIK_WRITER_IP:?Set the dedicated PostgreSQL client address}
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/authentik-writer.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind

@@ -25,6 +25,11 @@ path "auth/onboardrr-komodo/role/+/secret-id" {
   }
 }
 
+# Validate the stored SecretID against this host before explicit retirement.
+path "auth/onboardrr-komodo/role/+/secret-id/lookup" {
+  capabilities = ["update"]
+}
+
 path "auth/onboardrr-komodo/role/+/secret-id-accessor/destroy" {
   capabilities = ["update"]
 }

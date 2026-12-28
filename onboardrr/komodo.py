@@ -14,7 +14,6 @@ from .inventory import NAS_PROFILE, PROFILE, SERVER_PROFILE
 from .runs import Failure, Ownership, Resource, ResourceKind
 from .storage import device_lock
 
-
 REGISTRATION_STEP = "komodo-registration"
 MONGO_ID = re.compile(r"[0-9a-f]{24}")
 SERVER_TAGS = {PROFILE: "rpi", SERVER_PROFILE: "server", NAS_PROFILE: "nas"}
@@ -267,27 +266,35 @@ def verify_periphery_key(komodo, identifier, identity):
         raise ValueError("Komodo and the trusted SSH host report different Periphery identities.")
 
 
+def recorded_server(run):
+    servers = [item for item in run["resources"] if item["kind"] == ResourceKind.KOMODO_SERVER]
+    if len(servers) > 1:
+        raise ValueError("The current run has multiple recorded Komodo servers.")
+    if not servers and run["next_step"] != REGISTRATION_STEP:
+        raise ValueError("The current run has no recorded Komodo server.")
+    return servers[0] if servers else None
+
+
 def adopt_legacy_periphery(komodo, device, version, port, known_hosts, public_key, bao, runs):
     if not version or komodo.version() != version:
         raise ValueError("Confirm the observed Komodo Core version before adopting the existing server.")
     with device_lock(runs.database, device):
-        histories = runs.list(device["name"])
-        if not histories or histories[0]["next_step"] in {"ssh", "nas-prepare"}:
+        latest = runs.latest(device["name"])
+        if not latest or latest["next_step"] in {"ssh", "nas-prepare"}:
             raise ValueError("Complete SSH enrollment before adopting the existing Komodo server.")
-        run = runs.show(histories[0]["id"])
+        run = runs.show(latest["id"])
         verified = legacy_periphery(komodo, device, port, known_hosts, public_key, bao)
         if verified is None:
             return None
         identifier = verified["server_id"]
+        prior = recorded_server(run)
+        if prior and (prior["reference"] != identifier or prior["ownership"] != Ownership.REUSED):
+            raise ValueError("The current run does not own the existing Komodo adoption.")
         if run["next_step"] == REGISTRATION_STEP:
             runs.record_resource(run["id"], REGISTRATION_STEP,
                                  Resource(ResourceKind.KOMODO_SERVER, identifier, Ownership.REUSED))
             runs.complete_step(run["id"], REGISTRATION_STEP)
             run = runs.show(run["id"])
-        if not any(resource["kind"] == ResourceKind.KOMODO_SERVER
-                   and resource["reference"] == identifier and resource["ownership"] == Ownership.REUSED
-                   for resource in run["resources"]):
-            raise ValueError("The current run does not own the existing Komodo adoption.")
         # An adopted agent keeps its existing storage and deployment.
         while run["next_step"] in {"goku-files", "linux", "periphery"}:
             if any(resource["kind"] in {ResourceKind.GOKU_DIRECTORY, ResourceKind.GOKU_FILE, ResourceKind.MOUNT}
@@ -321,10 +328,12 @@ def register_device(komodo, device, address, version, passkey, runs, *, openbao=
     if not version or komodo.version() != version:
         raise ValueError("Confirm the observed Komodo Core version before registering the server.")
     with device_lock(runs.database, device):
-        histories = runs.list(device["name"])
-        if not histories or histories[0]["next_step"] in {"ssh", "nas-prepare"}:
+        latest = runs.latest(device["name"])
+        if not latest or latest["next_step"] in {"ssh", "nas-prepare"}:
             raise ValueError("Complete SSH enrollment before registering the server in Komodo.")
-        run_id = histories[0]["id"]
+        run_id = latest["id"]
+        run = runs.show(run_id)
+        prior = recorded_server(run)
         if openbao is not None:
             path = f"deployments/periphery/{device['name']}"
             try:
@@ -332,41 +341,28 @@ def register_device(komodo, device, address, version, passkey, runs, *, openbao=
             except HttpStatusError as error:
                 if error.status != 404:
                     raise
-                if (histories[0]["next_step"] != REGISTRATION_STEP
-                        or komodo.existing_server(device["name"], address) is not None):
+                if prior or komodo.existing_server(device["name"], address) is not None:
                     raise ValueError(f"Restore the existing Periphery passkey in OpenBao at {path}.") from None
                 passkey = create_periphery_passkey(openbao, path)
-        if histories[0]["next_step"] != REGISTRATION_STEP:
-            run = runs.show(run_id)
-            recorded = {
-                item["reference"] for item in run["resources"]
-                if item["kind"] == ResourceKind.KOMODO_SERVER
-            }
-            if not recorded:
-                raise ValueError("The current run has no recorded Komodo server.")
-            server_id, _ = komodo.register(device["name"], address, passkey, allow_create=False)
-            if server_id not in recorded:
-                raise ValueError("The Komodo server does not match the recorded registration.")
-            return run
         try:
-            server_id, ownership = komodo.register(device["name"], address, passkey)
-            prior = next(
-                (
-                    item for item in runs.show(run_id)["resources"]
-                    if item["kind"] == ResourceKind.KOMODO_SERVER and item["reference"] == server_id
-                ),
-                None,
-            )
             if prior:
+                server_id, _ = komodo.register(device["name"], address, passkey, allow_create=False)
+                if server_id != prior["reference"]:
+                    raise ValueError("The Komodo server does not match the recorded registration.")
+                if run["next_step"] != REGISTRATION_STEP:
+                    return run
                 ownership = Ownership(prior["ownership"])
-            runs.record_resource(
-                run_id, REGISTRATION_STEP, Resource(ResourceKind.KOMODO_SERVER, server_id, ownership)
-            )
+            else:
+                server_id, ownership = komodo.register(device["name"], address, passkey)
+                runs.record_resource(
+                    run_id, REGISTRATION_STEP, Resource(ResourceKind.KOMODO_SERVER, server_id, ownership)
+                )
             if ownership == Ownership.CREATED:
                 tag_name = SERVER_TAGS[device["profile"]]
                 add_resource_tags(komodo, "Server", server_id, [komodo.tag_id(tag_name)])
             runs.complete_step(run_id, REGISTRATION_STEP)
         except (OSError, ValueError):
-            runs.mark_failed(run_id, REGISTRATION_STEP, Failure.KOMODO_REGISTER)
+            if run["next_step"] == REGISTRATION_STEP:
+                runs.mark_failed(run_id, REGISTRATION_STEP, Failure.KOMODO_REGISTER)
             raise
         return runs.show(run_id)

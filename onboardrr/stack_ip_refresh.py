@@ -5,11 +5,18 @@ import os
 import re
 from time import monotonic, sleep
 
+import yaml
+
 from .komodo import MONGO_ID
 from .linux import run_ssh_probe
-from .stacks import ASSIGNMENT, COMPOSE_REFERENCE, REFERENCE, host_ip_variable, wait_update
+from .stacks import (
+    ASSIGNMENT,
+    COMPOSE_REFERENCE,
+    REFERENCE,
+    host_ip_variable,
+    wait_update,
+)
 from .storage import connect
-
 
 SIMPLE_REFERENCE = re.compile(r"(?<!\$)\$([A-Za-z_][A-Za-z0-9_]*)")
 INACTIVE_STATES = {"down", "stopped", "paused", "created"}
@@ -17,6 +24,25 @@ INACTIVE_STATES = {"down", "stopped", "paused", "created"}
 
 def compose_variables(contents):
     return {name for name, _ in COMPOSE_REFERENCE.findall(contents)} | set(SIMPLE_REFERENCE.findall(contents))
+
+
+def compose_without_comments(contents):
+    if "#" not in contents:
+        return contents
+    # Keep raw template expressions such as [[LAB_IP]] across YAML token boundaries.
+    parts = []
+    end = 0
+    try:
+        for token in yaml.scan(contents, Loader=yaml.SafeLoader):
+            start = token.start_mark.index
+            gap = contents[end:start]
+            parts.append("\n" if "#" in gap else gap)
+            end = token.end_mark.index
+            parts.append(contents[start:end])
+    except yaml.YAMLError:
+        # Unrendered templates may contain non-YAML syntax.
+        return "\n".join(line for line in contents.splitlines() if not line.lstrip().startswith("#"))
+    return "".join(parts)
 
 
 def uses_host_ip(stack, key):
@@ -37,7 +63,7 @@ def uses_host_ip(stack, key):
     if not sources:
         return bool(bindings)
     for contents in sources:
-        compose = "\n".join(line for line in contents.splitlines() if not line.lstrip().startswith("#"))
+        compose = compose_without_comments(contents)
         if key in REFERENCE.findall(compose) or compose_variables(compose).intersection(bindings):
             return True
     return False

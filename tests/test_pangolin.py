@@ -1,12 +1,21 @@
+import io
 import json
+import runpy
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from onboardrr.http_json import HttpStatusError
-from onboardrr.inventory import Inventory, PROFILE
-from onboardrr.pangolin import Pangolin, enroll_site
+from onboardrr.http_json import HttpStatusError, HttpTransportError
+from onboardrr.inventory import PROFILE, Inventory
+from onboardrr.pangolin import (
+    Pangolin,
+    SshIntegration,
+    enroll_site,
+    newt_record,
+    reference_site,
+)
 from onboardrr.runs import Ownership, Resource, ResourceKind, RunStore
 from onboardrr.secrets import OpenBao
 
@@ -282,3 +291,248 @@ class NewtEnrollmentTest(unittest.TestCase):
         self.transport.request.side_effect = [self.not_found, self.not_found, private_page([])]
         self.assertEqual(self.api.retire_site("lab-pi", "9", detach_private_routes=True, owned_routes=owned), "absent")
         self.assertEqual(owned["zero/9/5/192.168.1.42"]["status"], "absent")
+
+    def test_retirement_rechecks_identity_and_dependencies_after_detachment(self):
+        offline = {**self.site, "online": False}
+
+        def count(value):
+            return {"data": {"sites": [{"siteId": 9, "resourceCount": value}]}}
+
+        for site, remaining, expected in (
+            ({**offline, "niceId": "operator-renamed"}, 0, "identity-mismatch"),
+            ({**offline, "siteId": 12}, 0, "identity-mismatch"),
+            (self.site, 0, "site-online"),
+            (offline, None, "site-dependencies-unknown"),
+            (offline, 1, "site-has-dependencies"),
+        ):
+            with self.subTest(site=site["niceId"], remaining=remaining), patch(
+                "onboardrr.pangolin.detach_private_host_routes", return_value=True,
+            ) as detach:
+                self.transport.request.reset_mock()
+                self.transport.request.side_effect = [
+                    {"data": offline}, count(1), {"data": site}, count(remaining), {"success": True},
+                ]
+                self.assertEqual(self.api.retire_site("lab-pi", "9", detach_private_routes=True), expected)
+                detach.assert_called_once()
+                self.assertTrue(all(call.args[0] == "GET" for call in self.transport.request.call_args_list))
+
+    def test_invalid_site_lookup_and_deletion_responses_fail_with_a_controlled_error(self):
+        for result in (None, [], {"data": {"siteId": 10}}):
+            self.transport.request.return_value = result
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                self.api.site_by_id("9")
+        for confirmation in (None, [], {"success": 1}):
+            self.transport.request.side_effect = [
+                {"data": {**self.site, "online": False}},
+                {"data": {"sites": [{"siteId": 9, "resourceCount": 0}]}},
+                confirmation,
+            ]
+            with self.subTest(confirmation=confirmation), self.assertRaises(ValueError):
+                self.api.retire_site("lab-pi", "9")
+
+    def test_preview_hides_newt_material_and_never_opens_the_vault_or_changes_the_run(self):
+        sensitive = {**self.site, "newtSecret": "fixture-secret", "credentials": {"token": "private"}}
+        self.transport.request.side_effect = [self.not_found, self.empty_sites, {"data": sensitive}]
+        before = self.runs.show(self.run_id)
+        self.assertEqual(enroll_site(self.api, self.device, runs=self.runs), {"action": "create", "site": None})
+        result = enroll_site(self.api, self.device, runs=self.runs, bao=self.bao)
+        self.assertEqual(result["action"], "reuse")
+        self.assertEqual(result["site"], {key: self.site[key] for key in ("siteId", "niceId", "type", "online")})
+        self.assertEqual(self.runs.show(self.run_id), before)
+        self.assertFalse(self.bao.mock_calls)
+        self.assertTrue(all(call.args[0] == "GET" for call in self.transport.request.call_args_list))
+
+    def test_missing_prerequisites_stop_before_newt_credentials_can_be_issued(self):
+        other = Inventory(self.runs.database).add("fresh", None, "operator", 22, PROFILE)
+        with self.assertRaisesRegex(ValueError, "SSH"):
+            enroll_site(self.api, other, runs=self.runs, bao=self.bao, apply=True, site_only=True)
+        self.runs.complete_step(self.runs.open("fresh")["id"], "ssh")
+        with self.assertRaisesRegex(ValueError, "Periphery"):
+            enroll_site(self.api, other, runs=self.runs, bao=self.bao, apply=True)
+        self.transport.request.assert_not_called()
+        self.transport.request.side_effect = [self.not_found, self.empty_sites]
+        with self.assertRaisesRegex(ValueError, "OpenBao"):
+            enroll_site(self.api, self.device, runs=self.runs, apply=True)
+        self.assertFalse(self.bao.mock_calls)
+
+    def test_ambiguous_or_disappearing_display_name_blocks_creation(self):
+        legacy = {"siteId": 9, "name": "Lab-Pi"}
+        for sites, message in (([legacy, {**legacy, "siteId": 8}], "Several"), ([legacy], "changed")):
+            listing = {"sites": sites, "pagination": {"page": 1, "pageSize": 100, "total": len(sites)}}
+            self.transport.request.side_effect = [self.not_found, {"data": listing}, self.not_found]
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                enroll_site(self.api, self.device, runs=self.runs, bao=self.bao, apply=True)
+        self.transport.request.side_effect = [{"data": {**self.site, "type": "local"}}]
+        with self.assertRaisesRegex(ValueError, "different site"):
+            enroll_site(self.api, self.device, runs=self.runs, bao=self.bao, apply=True)
+        self.assertFalse(self.bao.mock_calls)
+        self.assertEqual(self.runs.show(self.run_id)["resources"], [])
+
+    def test_invalid_generated_pair_and_concurrent_vault_change_stop_before_site_creation(self):
+        self.bao.fields_with_version.return_value = ({}, 4)
+        self.bao.read.return_value = ("fixture-id", "changed")
+        for secret, reason in ((None, "credentials"), ("fixture-secret", "changed")):
+            self.transport.request.side_effect = [
+                self.not_found, self.empty_sites, {"data": {"newtId": "fixture-id", "newtSecret": secret}},
+            ]
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                enroll_site(self.api, self.device, runs=self.runs, bao=self.bao, apply=True)
+        self.bao.patch.assert_called_once_with("variables", self.fields, version=4)
+        self.assertTrue(all(call.args[0] == "GET" for call in self.transport.request.call_args_list))
+        self.assertEqual(self.runs.show(self.run_id)["resources"], [])
+
+    def test_permission_denial_and_missing_legacy_vault_record_never_create_a_pair(self):
+        for mount, code in (("services", 403), ("komodo", 404)):
+            self.bao.mount = mount
+            self.bao.fields_with_version.side_effect = HttpStatusError("OpenBao", "read", code)
+            self.transport.request.side_effect = [self.not_found, self.empty_sites]
+            with self.subTest(mount=mount), self.assertRaises(HttpStatusError) as caught:
+                enroll_site(self.api, self.device, runs=self.runs, bao=self.bao, apply=True)
+            self.assertEqual(caught.exception.status, code)
+        self.bao.create.assert_not_called()
+        self.bao.patch.assert_not_called()
+        self.bao.mount = "services"
+        with self.assertRaisesRegex(ValueError, "device name"):
+            newt_record(self.bao, "../lab-pi")
+
+    def test_retry_after_lost_create_acknowledgment_reuses_the_site_and_waits_for_newt(self):
+        offline = {"data": {**self.site, "online": False}}
+        self.transport.request.side_effect = [
+            self.not_found, self.empty_sites, {"data": {"newtId": "fixture-id", "newtSecret": "fixture-secret"}},
+            HttpTransportError("connection closed"), offline, offline, {"data": self.site},
+        ]
+        self.bao.fields_with_version.side_effect = [({}, 4)] + [(self.fields, 5)] * 3
+        self.bao.read.return_value = ("fixture-id", "fixture-secret")
+        options = {"runs": self.runs, "bao": self.bao, "apply": True}
+        with self.assertRaises(HttpTransportError):
+            enroll_site(self.api, self.device, **options)
+        self.assertEqual(enroll_site(self.api, self.device, **options)["action"], "reuse")
+        with patch("onboardrr.pangolin.configure_private_network", return_value={"action": "create"}) as routes:
+            pending = enroll_site(self.api, self.device, sync_routes=True, **options)
+            self.assertEqual(pending["status"], "incomplete")
+            self.assertNotIn("fixture", json.dumps(pending))
+            routes.assert_not_called()
+            self.runs.complete_step(self.run_id, "komodo-stacks")
+            enroll_site(self.api, self.device, **options)
+            routes.assert_called_once()
+        run = self.runs.show(self.run_id)
+        self.assertEqual(run["next_step"], "verify")
+        self.assertCountEqual([row["kind"] for row in run["resources"]], ["newt-credentials", "pangolin-site"])
+        self.assertNotIn("fixture", json.dumps(run))
+        self.bao.patch.assert_called_once()
+        self.assertEqual(sum(call.args[0] == "PUT" for call in self.transport.request.call_args_list), 1)
+
+    def test_retirement_keeps_live_replaced_or_unverified_sites(self):
+        offline = {"data": {**self.site, "online": False}}
+        for replies, expected in (
+            ([self.not_found, {"data": self.site}], "identity-mismatch"),
+            ([{"data": {**self.site, "type": "local"}}], "identity-mismatch"),
+            ([{"data": self.site}], "site-online"),
+            ([offline, {"data": {"sites": [None]}}], "site-dependencies-unknown"),
+            ([offline, {"data": {"sites": [{"siteId": 10}]}}], "site-dependencies-unknown"),
+            ([offline, {"data": {"sites": [{"siteId": 9, "resourceCount": False}]}}], "site-dependencies-unknown"),
+        ):
+            self.transport.request.side_effect = replies
+            with self.subTest(expected=expected):
+                self.assertEqual(self.api.retire_site("lab-pi", "9"), expected)
+        self.assertTrue(all(call.args[0] == "GET" for call in self.transport.request.call_args_list))
+
+
+class PangolinTransportTest(unittest.TestCase):
+    def setUp(self):
+        self.transport = Mock()
+        self.api = Pangolin(self.transport, "fixture-token", "lab")
+
+    def test_invalid_identifiers_and_authentication_fail_before_transport(self):
+        for token, organization in (("", "lab"), ("fixture\n", "lab"), ("fixture", "../lab")):
+            with self.assertRaises(ValueError):
+                Pangolin(self.transport, token, organization)
+        with self.assertRaises(ValueError):
+            self.api.site("site?other=1")
+        for identifier in ("0", "1/2", "٢"):
+            with self.assertRaisesRegex(ValueError, "numeric"):
+                self.api.site_by_id(identifier)
+        self.transport.request.assert_not_called()
+
+    def test_site_lookup_distinguishes_optional_absence_from_denial_and_malformed_data(self):
+        denied = HttpStatusError("Pangolin", "site", 403)
+        self.transport.request.side_effect = [denied, denied, None, {"data": []}, {"data": {"siteId": True}}]
+        with self.assertRaises(HttpStatusError):
+            self.api.site("lab", optional=True)
+        with self.assertRaises(HttpStatusError):
+            self.api.site_by_id("9")
+        for _ in range(3):
+            with self.assertRaisesRegex(ValueError, "valid"):
+                self.api.site("lab", optional=True)
+
+    def test_reference_site_exposes_only_public_fields(self):
+        with patch("onboardrr.pangolin.JsonService") as service:
+            service.return_value.request.return_value = {"data": {
+                "siteId": 9, "name": "lab", "newtId": "fixture-id", "secret": "fixture-secret",
+            }}
+            result = reference_site("https://pangolin.example", "fixture", "org", "lab")
+        self.assertEqual(result, {"siteId": 9, "name": "lab"})
+
+    @staticmethod
+    def relay(payload):
+        with patch("sys.stdin", io.StringIO(payload)), patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            runpy.run_module("onboardrr.remote.pangolin_api", run_name="__main__")
+        return stdout.getvalue()
+
+    def test_ssh_relay_keeps_private_payload_off_argv_and_forwards_it_to_one_container(self):
+        api = Pangolin(SshIntegration("controller.local"), "fixture-token", "lab")
+        body = {"newtId": "fixture-id", "secret": "fixture-secret"}
+        request = Mock(return_value=b'{"internal":{"IPAddress":"192.168.10.5"}}')
+
+        def ssh(argv, **kwargs):
+            self.assertIn("StrictHostKeyChecking=yes", argv)
+            self.assertNotIn("fixture", str(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout=self.relay(kwargs["input"]))
+
+        with (
+            patch("onboardrr.pangolin.subprocess.run", side_effect=ssh),
+            patch("subprocess.check_output", request),
+            patch("http.client.HTTPConnection") as connect,
+        ):
+            connection = connect.return_value
+            response = connection.getresponse.return_value
+            response.status = 201
+            response.read.return_value = b'{"data":{"siteId":9}}'
+            self.assertEqual(api.request("PUT", "site", "create site", body), {"siteId": 9})
+        connect.assert_called_once_with("192.168.10.5", 3003, timeout=10)
+        sent = connection.request.call_args
+        self.assertEqual(sent.args, ("PUT", "/v1/org/lab/site"))
+        self.assertEqual(sent.kwargs["headers"]["Authorization"], "Bearer fixture-token")
+        self.assertEqual(json.loads(sent.kwargs["body"]), body)
+        connection.close.assert_called_once()
+
+    def test_relay_refuses_ambiguous_networks_and_oversized_replies(self):
+        payload = json.dumps({"method": "GET", "path": "/v1/site/9", "headers": {}, "data": None})
+        with patch("subprocess.check_output") as inspect, patch("http.client.HTTPConnection") as connect:
+            for addresses in ([], ["8.8.8.8"], ["192.168.1.2", "192.168.1.3"]):
+                inspect.return_value = json.dumps({index: {"IPAddress": ip} for index, ip in enumerate(addresses)})
+                with self.subTest(addresses=addresses), self.assertRaises(SystemExit):
+                    self.relay(payload)
+            connect.assert_not_called()
+            inspect.return_value = '{"internal":{"IPAddress":"192.168.10.5"}}'
+            reply = connect.return_value.getresponse.return_value
+            reply.status = 200
+            reply.read.return_value = b"x" * (4 * 1024 * 1024 + 1)
+            with self.assertRaises(SystemExit):
+                self.relay(payload)
+            connect.return_value.close.assert_called_once()
+
+    def test_ssh_failures_do_not_log_raw_output_and_preserve_http_status(self):
+        api = Pangolin(SshIntegration("controller.local"), "fixture-token", "lab")
+        with patch("onboardrr.pangolin.subprocess.run") as ssh:
+            ssh.side_effect = [
+                subprocess.TimeoutExpired("sensitive-data", 25),
+                Mock(stdout="sensitive-data"), Mock(stdout='{"status":true}'), Mock(stdout='{"status":403}'),
+            ]
+            for _ in range(3):
+                with self.assertRaisesRegex(ValueError, "over SSH") as caught:
+                    api.site("lab", optional=True)
+                self.assertNotIn("sensitive", str(caught.exception))
+            with self.assertRaises(HttpStatusError) as caught:
+                api.site("lab", optional=True)
+            self.assertEqual(caught.exception.status, 403)

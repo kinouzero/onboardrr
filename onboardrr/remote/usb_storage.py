@@ -12,7 +12,6 @@ import tempfile
 from pathlib import Path
 from uuid import uuid4
 
-
 BY_ID = Path("/dev/disk/by-id")
 FSTAB = Path("/etc/fstab")
 BOOT_CMDLINES = (Path("/boot/firmware/cmdline.txt"), Path("/boot/cmdline.txt"))
@@ -170,6 +169,17 @@ def prepare_usb_transport(request, alias, node):
             "blockers": ["Reboot the Raspberry Pi to enable the USB bridge fallback, then retry this step."]}
 
 
+def check_unique_uuid(node, devices):
+    uuid = node.get("uuid")
+    if not uuid:
+        return
+    names = {item["name"] for disk in devices for item in walk(disk) if item.get("uuid") == uuid}
+    if node["name"] not in names:
+        raise ValueError("The selected USB volume UUID changed. Load the USB devices again.")
+    if len(names) != 1:
+        raise ValueError("The volume UUID is also used by another connected device.")
+
+
 def format_volume(request, alias, node, devices):
     if node["ro"]:
         raise ValueError("The selected volume is read-only.")
@@ -177,6 +187,7 @@ def format_volume(request, alias, node, devices):
         raise ValueError("The selected volume has a storage signature that must be handled manually.")
     if request["apply"] and request["confirm_device"] != alias:
         raise ValueError("Confirm formatting with the exact selected USB device path.")
+    check_unique_uuid(node, devices)
     report = {"status": "preview", "usb_device": alias, "mountpoint": request["mountpoint"],
               "filesystem": "ext4", "size": node["size"], "previous_mountpoints": mounts(node)}
     if not request["apply"]:
@@ -209,7 +220,7 @@ def format_volume(request, alias, node, devices):
         original = FSTAB.read_text()
         cleaned, _ = remove_formatted_entries(original, node)
         if cleaned != original:
-            write_fstab(cleaned, metadata)
+            write_fstab(cleaned, metadata, expected=original)
             run("systemctl", "daemon-reload")
         assert_current(alias, formatted)
         run("udevadm", "trigger", "--action=change", "--settle", formatted["name"])
@@ -221,7 +232,7 @@ def format_volume(request, alias, node, devices):
     return {**report, "mounted": True}
 
 
-def atomic_write(path, contents, metadata, *, expected=None):
+def atomic_write(path, contents, metadata, *, expected):
     fd, temporary = tempfile.mkstemp(prefix=f".onboardrr-{path.name}-", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as stream:
@@ -233,26 +244,27 @@ def atomic_write(path, contents, metadata, *, expected=None):
             stream.write(contents)
             stream.flush()
             os.fsync(stream.fileno())
-        if expected is not None:
-            current = path.lstat()
-            if (not os.path.samestat(current, metadata) or current.st_ctime_ns != metadata.st_ctime_ns
-                    or path.read_bytes() != expected):
-                raise ValueError("The Raspberry Pi boot command line changed during preparation. Retry the step.")
+        current = path.lstat()
+        if (not os.path.samestat(current, metadata) or current.st_ctime_ns != metadata.st_ctime_ns
+                or path.read_bytes() != expected):
+            target = "/etc/fstab" if path == FSTAB else "The Raspberry Pi boot command line"
+            raise ValueError(f"{target} changed during preparation. Retry the step.")
         os.replace(temporary, path)
     finally:
         Path(temporary).unlink(missing_ok=True)
 
 
-def write_fstab(contents, metadata):
-    atomic_write(FSTAB, contents.encode(), metadata)
+def write_fstab(contents, metadata, *, expected):
+    atomic_write(FSTAB, contents.encode(), metadata, expected=expected.encode())
 
 
 def same_source(source, node):
-    if "=" in source:
+    source = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), source)
+    if not source.startswith("/") and "=" in source:
         tag, value = source.split("=", 1)
         if tag not in {"UUID", "PARTUUID", "LABEL", "PARTLABEL"}:
             return False
-        value = re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value.strip('"'))
+        value = value.strip('"')
         if not value or "/" in value or value in {".", ".."}:
             return False
         source = "/dev/disk/by-" + tag.lower() + "/" + value
@@ -312,12 +324,24 @@ def fstab_metadata():
     return metadata
 
 
-def mount_configuration(request, node, *, replacing=None):
-    target = request["mountpoint"]
-    filesystem, uuid = node["fstype"], node["uuid"]
+def check_mount_target(target, node, *, allow_automount):
     path = Path(target)
     if path.parent.resolve() != path.parent or not path.parent.is_dir() or path.is_symlink():
         raise ValueError("Choose a mount point and parent that are real directories.")
+    if target in mounts(node):
+        return
+    mounted = mount_types(target)
+    if allow_automount and mounted == ["autofs"]:
+        return
+    if mounted:
+        raise ValueError("Another filesystem is already mounted at the selected path.")
+    if path.exists() and (not path.is_dir() or any(path.iterdir())):
+        raise ValueError("Choose an empty mount point to avoid hiding local data.")
+
+
+def mount_configuration(request, node, *, replacing=None):
+    target = request["mountpoint"]
+    filesystem, uuid = node["fstype"], node["uuid"]
     metadata = fstab_metadata()
     options = "defaults,nodev,nosuid,nofail,x-systemd.automount,x-systemd.device-timeout=10s"
     if filesystem in {"exfat", "vfat"}:
@@ -327,33 +351,31 @@ def mount_configuration(request, node, *, replacing=None):
     original = FSTAB.read_text()
     contents, replaced = remove_formatted_entries(original, replacing) if replacing is not None else (original, set())
     updated = fstab_update(contents, node, target, line)
-    if target not in mounts(replacing if replacing is not None else node):
-        mounted = mount_types(target)
-        managed_autofs = mounted == ["autofs"] and (updated == original or target in replaced)
-        if mounted and not managed_autofs:
-            raise ValueError("Another filesystem is already mounted at the selected path.")
-        if not managed_autofs and path.exists() and (not path.is_dir() or any(path.iterdir())):
-            raise ValueError("Choose an empty mount point to avoid hiding local data.")
+    check_mount_target(target, replacing if replacing is not None else node,
+                       allow_automount=updated == original or target in replaced)
     return original, updated, metadata
 
 
 def activate_mount(node, target, configuration):
     original, updated, metadata = configuration
+    check_mount_target(target, node, allow_automount=updated == original)
     path = Path(target)
     if not path.exists():
         path.mkdir(mode=0o755)
     changed = updated != original
     if changed:
-        write_fstab(updated, metadata)
+        write_fstab(updated, metadata, expected=original)
+        metadata = fstab_metadata()
     try:
         if changed:
             run("systemctl", "daemon-reload")
         if target not in mounts(node):
             unit = run("systemd-escape", "--path", "--suffix=mount", target).strip()
+            check_mount_target(target, node, allow_automount=True)
             run("systemctl", "start", unit, timeout=30)
     except ValueError:
         if changed:
-            write_fstab(original, metadata)
+            write_fstab(original, metadata, expected=updated)
             run("systemctl", "daemon-reload")
         raise
 
@@ -363,9 +385,7 @@ def mount_volume(request, alias, node, devices):
     filesystem, uuid = node.get("fstype"), node.get("uuid")
     if filesystem not in FILESYSTEMS or not uuid or not UUID.fullmatch(uuid):
         raise ValueError("Select a volume with a supported filesystem and UUID, or format it separately.")
-    uuid_devices = {item["name"] for disk in devices for item in walk(disk) if item.get("uuid") == uuid}
-    if len(uuid_devices) != 1:
-        raise ValueError("The volume UUID is also used by another connected device.")
+    check_unique_uuid(node, devices)
     report = {"usb_device": alias, "mountpoint": target, "filesystem": filesystem, "uuid": uuid,
               "current_mountpoints": mounts(node)}
     other_mounts = [path for path in mounts(node) if path != target]
@@ -449,6 +469,7 @@ def handle(request):
         raise ValueError("Select an eligible USB volume from the current device list.")
     node = volumes[alias]
     if request.get("unmount"):
+        check_unique_uuid(node, devices)
         return unmount_volume(request, alias, node)
     if request["format"] and request["apply"] and request.get("confirm_device") != alias:
         raise ValueError("Confirm formatting with the exact selected USB device path.")

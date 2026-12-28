@@ -11,7 +11,6 @@ from .host_resolution import resolve_addresses
 from .inventory import Inventory
 from .secrets import stored_host_ipv4
 
-
 LAN_NETWORKS = tuple(IPv4Network(network) for network in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 
 

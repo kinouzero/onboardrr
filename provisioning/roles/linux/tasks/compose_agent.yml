@@ -94,14 +94,29 @@
          + ([{'variant': 'komodo', 'directory': onboardrr_komodo_agent_directory, 'output': 'rendered'}]
             if onboardrr_compose_agent.komodo is defined else []) }}
 
-- name: Detect Uptime Kuma on the operator's Docker engine
-  become: false
-  remote_user: "{{ onboardrr_user }}"
-  ansible.builtin.command:
-    argv: ["{{ ansible_facts.python.executable }}", "-"]
-    stdin: "{{ onboardrr_kuma_probe_b64 | b64decode }}"
-  register: onboardrr_kuma
-  changed_when: false
+- name: Build the host's OpenBao bootstrap services from the baseline
+  vars:
+    agent_name: "openbao-agent-{{ item.variant }}"
+    agent_source: "{{ onboardrr_openbao_agent_template.services[agent_name] }}"
+    agent_directory: "{{ (item.directory | replace('$', '$$') | to_json)[1:-1] }}"
+    agent_url: "{{ (onboardrr_compose_agent.url | replace('$', '$$') | to_json)[1:-1] }}"
+    agent_connection: >-
+      {{ (onboardrr_name | to_json) ~ ', ' ~ (onboardrr_openbao_host_ip | to_json) }}
+    agent_service: >-
+      {{ agent_source | to_json
+         | replace('${OPENBAO_AGENT_DIR}', agent_directory)
+         | replace('${URL_BAO}', agent_url)
+         | replace('${HOSTNAME}', onboardrr_name)
+         | replace('${PUID}', onboardrr_account[1] | string)
+         | replace('${PGID}', onboardrr_account[2] | string)
+         | from_json }}
+  ansible.builtin.set_fact:
+    onboardrr_openbao_bootstrap_services: >-
+      {{ onboardrr_openbao_bootstrap_services | default({}) |
+         combine({agent_name: agent_service
+           | combine({'labels': {'kuma.__docker': agent_connection}}, recursive=true)
+           | combine({'networks': ['openbao']} if onboardrr_openbao_internal_endpoint else {})}) }}
+  loop: "{{ onboardrr_agent_specs }}"
   when: not ansible_check_mode
 
 - name: Configure the operator's OpenBao Compose project
@@ -122,6 +137,7 @@
           DOCKER_API_PORT={{ onboardrr_openbao_docker_api_port | int }}
           DOCKER_HOSTNAME={{ onboardrr_name }}
           HOST_IP={{ onboardrr_openbao_host_ip }}
+          HOSTNAME={{ onboardrr_name }}
           URL_BAO={{ onboardrr_compose_agent.url | to_json }}
         mode: "0600"
         follow: false
@@ -276,8 +292,17 @@
         follow: false
 
     - name: Install the Compose override for the Komodo Core service
-      ansible.builtin.template:
-        src: komodo-core.openbao.yaml.j2
+      ansible.builtin.copy:
+        content: >-
+          {{ {'services': {'komodo': {
+               'command': ['/bin/bash', '/run/komodo-openbao/watch-core.sh'],
+               'environment': {'KOMODO_CONFIG_PATHS': '/config,/run/komodo-openbao/rendered/core.config.toml'},
+               'volumes': [
+                 {'type': 'bind', 'source': (onboardrr_openbao_directory ~ '/komodo/watch-core.sh') | replace('$', '$$'),
+                  'target': '/run/komodo-openbao/watch-core.sh', 'read_only': true},
+                 {'type': 'bind', 'source': (onboardrr_komodo_agent_directory ~ '/rendered') | replace('$', '$$'),
+                  'target': '/run/komodo-openbao/rendered', 'read_only': true}
+               ]}}} | to_nice_yaml(indent=2, sort_keys=false, width=4096) }}
         dest: "{{ onboardrr_openbao_directory }}/komodo/core.override.yaml"
         mode: "0600"
         follow: false

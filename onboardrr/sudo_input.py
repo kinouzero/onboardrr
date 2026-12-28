@@ -8,7 +8,6 @@ from contextlib import contextmanager
 
 from .progress import request_input
 
-
 MAX_PASSWORD_BYTES = 512
 
 
@@ -19,12 +18,13 @@ class SudoInput:
 
     def __call__(self):
         if self.password is None:
-            self.password = request_input("sudo-password")
-            if self.password is None:
+            password = request_input("sudo-password")
+            if password is None:
                 if not sys.stdin.isatty():
                     raise ValueError("Use a terminal to enter the sudo password securely.")
-                self.password = getpass.getpass("Target sudo password: ")
-            encode_password(self.password)
+                password = getpass.getpass("Target sudo password: ")
+            encode_password(password)
+            self.password = password
         return self.password
 
 

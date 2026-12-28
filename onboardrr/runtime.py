@@ -5,8 +5,8 @@ import sys
 import tomllib
 from pathlib import Path
 
-
 CONTROLLER_SETTINGS = {
+    "compose_templates_dir": "ONBOARDRR_COMPOSE_TEMPLATES_DIR",
     "openbao_url": "ONBOARDRR_BAO_URL",
     "openbao_mount": "ONBOARDRR_BAO_MOUNT",
     "openbao_layout": "ONBOARDRR_BAO_LAYOUT",
@@ -31,14 +31,19 @@ CONTROLLER_SETTINGS = {
     "portabase_api_token_file": "ONBOARDRR_PORTABASE_API_TOKEN_FILE",
     "router_provider": "ONBOARDRR_ROUTER_PROVIDER",
     "router_url": "ONBOARDRR_ROUTER_URL",
+    "router_lan_ip": "ONBOARDRR_ROUTER_LAN_IP",
 }
 
 
-def load_controller_settings():
+def configuration_directory():
     config_home = Path(os.environ.get("XDG_CONFIG_HOME", ""))
     if not config_home.is_absolute():
         config_home = Path.home() / ".config"
-    path = config_home / "onboardrr" / "config.toml"
+    return config_home / "onboardrr"
+
+
+def load_controller_settings():
+    path = configuration_directory() / "config.toml"
     try:
         with path.open("rb") as stream:
             settings = tomllib.load(stream)

@@ -1,16 +1,19 @@
 import hashlib
 import json
 import os
+import runpy
 import shlex
 import subprocess
 import tempfile
 import unittest
 from base64 import b64encode
 from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from onboardrr import nas, ssh
+from onboardrr.compose_templates import nas_openbao_template
 from onboardrr.inventory import NAS_PROFILE, Inventory
 from onboardrr.primary_storage import StorageEndpoint
 from onboardrr.remote import nas_mount, nas_openbao, reconcile
@@ -27,6 +30,8 @@ class NasControllerTest(unittest.TestCase):
                       "docker": "27.1.2", "compose": "2.29.1", "uid": "1000"}
         self.client = Mock()
         self.key = self.enterContext(patch("onboardrr.nas.ssh.load_public_key")).return_value
+        self.key.get_name.return_value = "ssh-ed25519"
+        self.key.asbytes.return_value = b"fixture"
         self.enterContext(patch("onboardrr.nas.ssh.agent_identity", return_value=nullcontext("agent")))
         self.enterContext(patch("onboardrr.nas.ssh.connect", return_value=nullcontext(self.client)))
         self.storage_password = Mock(return_value="fixture-sudo")
@@ -35,8 +40,6 @@ class NasControllerTest(unittest.TestCase):
         runs = RunStore(self.database)
         run_id = runs.open("luffy")["id"]
         runs.complete_step(run_id, "ssh")
-        self.key.get_name.return_value = "ssh-ed25519"
-        self.key.asbytes.return_value = b"fixture"
         replies = [self.facts.copy(), self.facts.copy(), {"changed": "yes"},
                    {"changed": "yes"}, {"changed": "no"}, {}]
         with (patch("onboardrr.nas.run", side_effect=replies) as call,
@@ -52,6 +55,147 @@ class NasControllerTest(unittest.TestCase):
         self.assertEqual([item.args[1] for item in call.call_args_list],
                          ["inspect", "inspect", "install-entware", "install-python", "apply", "docker-login"])
         self.assertEqual(call.call_args.kwargs["payload"], b"fixture-token\n")
+
+    def test_unconfirmed_apply_preserves_progress_and_retries_without_extra_changes(self):
+        runs = RunStore(self.database)
+        run_id = runs.open("luffy")["id"]
+        runs.complete_step(run_id, "ssh")
+        facts = b"container_station=TRUE\ndocker=27.1.2\ncompose=2.29.1\n"
+        for reply in (b"", b"changed=unknown\n"):
+            with (
+                self.subTest(reply=reply),
+                patch.object(ssh, "command", side_effect=[(0, facts), (0, reply)]),
+                self.assertRaisesRegex(ValueError, "apply"),
+            ):
+                nas.prepare(self.database, self.device, None, None, None, True, component="docker")
+            self.assertEqual(runs.show(run_id)["next_step"], "nas-prepare")
+        with patch.object(ssh, "command", side_effect=[(0, facts), (0, b"changed=no\n")] * 2):
+            for _ in range(2):
+                result = nas.prepare(self.database, self.device, None, None, None, True, component="docker")
+                self.assertFalse(result["changed"])
+                self.assertEqual(runs.show(run_id)["next_step"], "komodo-registration")
+
+    def test_successful_entware_install_does_not_mask_an_unconfirmed_python_install(self):
+        with (
+            patch.object(nas, "run", side_effect=[self.facts, {"changed": "yes"}, {}]),
+            patch.object(ssh, "sudo_access", return_value="passwordless"),
+            self.assertRaisesRegex(ValueError, "install-python"),
+        ):
+            nas.prepare(self.database, self.device, None, None, None, True, component="system")
+        self.assertEqual(self.facts["python"], "no")
+
+    def test_openbao_preview_and_privileged_only_docker_never_request_credentials(self):
+        with (
+            patch.object(nas, "run", side_effect=[self.facts, {**self.facts, "docker": ""}, self.facts]),
+            patch.object(ssh, "sudo_access", return_value="passwordless"),
+            patch("onboardrr.compose_agent.configured_compose_agent") as credentials,
+            patch.object(ssh, "script") as deploy,
+        ):
+            preview = nas.prepare_openbao(self.database, self.device, None, None, apply=False, ensure=True)
+            self.assertEqual(preview["mode"], "check")
+            self.assertFalse(preview["blockers"])
+            blocked = nas.prepare_openbao(self.database, self.device, None, None, apply=True, ensure=True)
+            self.assertEqual(blocked["mode"], "check")
+            self.assertIn("Docker socket directly", blocked["blockers"][0])
+            credentials.assert_not_called()
+            deploy.assert_not_called()
+
+    def test_openbao_uses_the_host_network_and_deploys_only_configured_agents(self):
+        for core in (False, True):
+            agent = {"url": "https://bao.example", "host_ip": None, "docker_api_port": None, "secret_id": "fixture"}
+            if core:
+                agent.update(host_ip="192.168.1.31", docker_api_port=2382, komodo={"secret_id": "other"})
+            with (
+                self.subTest(core=core),
+                patch.object(nas, "run", return_value=self.facts),
+                patch("onboardrr.compose_agent.configured_compose_agent", return_value=agent) as credentials,
+                patch("onboardrr.deployment_images.target_architecture", return_value="arm64"),
+                patch("onboardrr.deployment_images.resolve_deployment_images") as images,
+                patch.object(ssh, "script", return_value=b'{"status":"ready"}') as deploy,
+            ):
+                report = nas.prepare_openbao(self.database, self.device, None, None, apply=True, ensure=True,
+                                             require_core=core, render_project="backup")
+                credentials.assert_called_once_with("luffy", ensure=True, require_core=core, render_project="backup")
+                self.assertEqual(report["openbao"], {"status": "ready"})
+                self.assertNotIn("secret_id", json.dumps(report))
+                payload = json.loads(deploy.call_args.args[2])
+                self.assertEqual(payload["address"], agent["host_ip"] or self.device["host"])
+                self.assertEqual(payload["port"], 2382 if core else 2380)
+                services = payload["compose"]["services"]
+                self.assertIn("openbao-agent-compose", services)
+                self.assertEqual("openbao-agent-komodo" in services, core)
+                images.assert_called_once_with(payload["compose"], "arm64", "luffy")
+
+    def test_openbao_requires_credentials_and_a_ready_remote_agent(self):
+        agent = {"url": "https://bao.example", "host_ip": None, "docker_api_port": None}
+        with (
+            patch.object(nas, "run", return_value=self.facts),
+            patch("onboardrr.compose_agent.configured_compose_agent", side_effect=[None, agent]),
+            patch("onboardrr.deployment_images.target_architecture", return_value="amd64"),
+            patch("onboardrr.deployment_images.resolve_deployment_images"),
+            patch.object(ssh, "script", return_value=b'{"status":"failed","error":"cache unavailable"}') as deploy,
+        ):
+            with self.assertRaisesRegex(ValueError, "credentials"):
+                nas.prepare_openbao(self.database, self.device, None, None, apply=True, ensure=False)
+            deploy.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "cache unavailable"):
+                nas.prepare_openbao(self.database, self.device, None, None, apply=True, ensure=True)
+
+    def test_docker_login_alone_does_not_prepare_entware_or_complete_the_run(self):
+        runs = RunStore(self.database)
+        run_id = runs.open("luffy")["id"]
+        runs.complete_step(run_id, "ssh")
+        with patch.object(nas, "run", side_effect=[self.facts, {}]) as execute:
+            nas.prepare(self.database, self.device, None, None, None, True, component="docker-auth",
+                        docker_auth={"username": "operator", "token": "fixture"})
+        self.assertEqual([call.args[1] for call in execute.call_args_list], ["inspect", "docker-login"])
+        self.assertEqual(runs.show(run_id)["next_step"], "nas-prepare")
+
+    def test_ready_system_needs_no_privileges_and_docker_blockers_stay_scoped(self):
+        facts = {"entware_state": "ready", "python": "yes", "container_station": "FALSE"}
+        with (
+            patch.object(nas, "run", return_value=facts) as execute,
+            patch.object(ssh, "sudo_access") as sudo,
+        ):
+            nas.prepare_bootstrap(self.client, self.device, None, self.key)
+            report = nas.prepare(self.database, self.device, None, None, None, True, component="system")
+            self.assertFalse(report["changed"] or report["blockers"])
+            with self.assertRaisesRegex(ValueError, "Container Station"):
+                nas.prepare(self.database, self.device, None, None, None, True, component="docker")
+            self.assertEqual([call.args[1] for call in execute.call_args_list], ["inspect"] * 3)
+            sudo.assert_not_called()
+
+    def test_unavailable_dependencies_stop_bootstrap_before_installation(self):
+        for facts, message in [
+            ({"entware_state": "conflict"}, "occupied /opt"),
+            ({"entware_state": "unknown"}, "whether Entware"),
+            ({"entware_state": "ready"}, "install Python"),
+            ({"compose": "1.29.2"}, "Compose V2"),
+        ]:
+            with (
+                self.subTest(facts=facts),
+                patch.object(nas, "run", return_value={**self.facts, **facts}) as execute,
+                patch.object(ssh, "sudo_access", return_value="unavailable"),
+                self.assertRaisesRegex(ValueError, message),
+            ):
+                nas.prepare_bootstrap(self.client, self.device, None, self.key)
+            execute.assert_called_once()
+
+    def test_qts_failure_reports_the_action_without_echoing_registry_credentials(self):
+        for action, status, message in [
+            ("inspect", 2, "QTS"), ("install-entware", 4, "administrator"),
+            ("install-entware", 5, "prerequisites"), ("install-entware", 6, "SHA-256"),
+            ("install-entware", 7, "opkg"), ("apply", 8, "Compose"),
+            ("docker-login", 9, "Docker Hub"), ("docker-login", 10, "Docker Hub"),
+            ("install-python", 11, "Python"), ("apply", 1, "NAS apply"),
+        ]:
+            with (
+                self.subTest(status=status),
+                patch.object(ssh, "command", return_value=(status, b"fixture-token")),
+                self.assertRaisesRegex(ValueError, message) as error,
+            ):
+                nas.run(self.client, action, sudo="passwordless", payload=b"fixture-token")
+            self.assertNotIn("fixture-token", str(error.exception))
 
     def test_secondary_mount_checks_sudo_and_configures_nfs_without_smb_credentials(self):
         cifs, nfs = self.endpoint.mount_sources("luffy")
@@ -76,24 +220,50 @@ class NasControllerTest(unittest.TestCase):
         for name, apply, expected in (("luffy", False, None), ("goku", True, "compose-local")):
             with self.subTest(name=name, apply=apply):
                 device = {**self.device, "name": name}
-                with (patch("onboardrr.nas.run") as call, patch("onboardrr.secrets.configured_openbao") as bao):
+                with (patch("onboardrr.nas.run", return_value={"ready": "yes"}) as call,
+                      patch("onboardrr.secrets.configured_openbao") as bao):
                     report = nas.prepare_storage(self.database, device, None, None, self.endpoint, "//host/compose",
                                                  "host:/data", apply=apply, password_provider=self.storage_password)
                     if expected:
                         call.assert_called_once_with(self.client, expected)
-                        self.assertEqual(report["compose"], "/share/compose")
+                        self.assertEqual(report["compose"], "local")
                     else:
                         call.assert_not_called()
                     bao.assert_not_called()
         self.storage_password.assert_not_called()
 
+    def test_primary_storage_needs_a_confirmed_local_workspace(self):
+        device = {**self.device, "name": self.endpoint.name}
+        for reply in (b"", b"ready=no\n"):
+            with (
+                self.subTest(reply=reply),
+                patch.object(ssh, "command", return_value=(0, reply)),
+                self.assertRaisesRegex(ValueError, "local Compose"),
+            ):
+                nas.prepare_storage(self.database, device, None, None, self.endpoint, None, None,
+                                    apply=True, password_provider=self.storage_password)
+        self.storage_password.assert_not_called()
+
+    def test_preexisting_nfs_export_reports_mount_failure_without_recreating_it(self):
+        operator = {"uid": "1000", "gid": "100", "home": "/homes/operator"}
+        with (
+            patch.object(nas, "run", side_effect=[operator, {"error": "mount unavailable"}]),
+            patch.object(ssh, "sudo_access", return_value="passwordless"),
+            patch("onboardrr.goku_export.ensure_goku_export") as export,
+            self.assertRaisesRegex(ValueError, "mount unavailable"),
+        ):
+            nas.prepare_storage(self.database, self.device, None, None, self.endpoint, None, "host:/data",
+                                apply=True, password_provider=self.storage_password)
+        export.assert_not_called()
+        self.storage_password.assert_not_called()
+
     def test_secondary_stops_before_reading_secrets_when_the_operator_cannot_use_sudo(self):
         with (patch("onboardrr.nas.run", return_value={"uid": "1000", "gid": "100", "home": "/homes/operator"}),
               patch("onboardrr.nas.ssh.sudo_access", return_value="unavailable"),
-              patch("onboardrr.secrets.configured_openbao") as bao):
-            with self.assertRaisesRegex(ValueError, "requires QTS sudo"):
-                nas.prepare_storage(self.database, self.device, None, None, self.endpoint, "//host/compose",
-                                    "host:/data", apply=True, password_provider=self.storage_password)
+              patch("onboardrr.secrets.configured_openbao") as bao,
+              self.assertRaisesRegex(ValueError, "requires QTS sudo")):
+            nas.prepare_storage(self.database, self.device, None, None, self.endpoint, "//host/compose",
+                                "host:/data", apply=True, password_provider=self.storage_password)
         bao.assert_not_called()
 
     def test_qts_wire_command_keeps_sudo_password_and_credentials_in_stdin(self):
@@ -238,7 +408,8 @@ class NasTest(unittest.TestCase):
                 return ""
 
             request = {"device": "nas", "address": "192.0.2.12", "port": 2380,
-                       "image": "ghcr.io/openbao/openbao:2.7.3", "agent": {
+                       "compose": nas_openbao_template("nas", "https://bao.example", "192.0.2.12"),
+                       "agent": {
                            "projects": ["config"], "url": "https://bao.example",
                            "role_id": "fixture-role", "secret_id": "fixture-secret",
                            "config_b64": b64encode(b"{}").decode(),
@@ -249,10 +420,10 @@ class NasTest(unittest.TestCase):
                 compose = json.loads((home / ".docker/compose/compose.openbao.yml").read_text())
                 self.assertEqual(compose["name"], "secrets")
                 service = compose["services"]["openbao-agent-compose"]
-                self.assertEqual(service["labels"]["docker.stack"], "secrets")
+                self.assertEqual(service["labels"]["docker.stack"], "baseline")
                 self.assertEqual(service["labels"]["homepage.href"], "https://bao.example")
                 self.assertEqual(service["labels"]["homepage.group"], "Docker nas")
-                self.assertEqual(service["labels"]["kuma.__docker"], '"nas", "tcp", "http://192.0.2.12:2380"')
+                self.assertEqual(service["labels"]["kuma.__docker"], '"nas", "192.0.2.12"')
                 self.assertEqual(service["volumes"][1]["source"], str(root / "compose/cache"))
                 self.assertIn("DOCKER_API_PORT=2380", (root / "compose.env").read_text())
                 self.assertEqual((root / "compose/agent/secret-id").stat().st_mode & 0o777, 0o600)
@@ -260,19 +431,17 @@ class NasTest(unittest.TestCase):
                 calls.clear()
                 self.assertEqual(nas_openbao.install(request)["status"], "ready")
                 self.assertNotIn("--force-recreate", next(args for args in calls if "up" in args))
-                self.assertEqual(nas_openbao.install({**request, "kuma_local": True})["status"], "ready")
-                labels = json.loads((home / ".docker/compose/compose.openbao.yml").read_text())["services"][
-                    "openbao-agent-compose"]["labels"]
-                self.assertEqual(labels["kuma.__docker"], '"nas", "socket", "/var/run/docker.sock"')
 
     def test_openbao_migrates_only_the_recognized_legacy_agent_and_restores_it_on_failure(self):
         name = "openbao-agent-compose"
         request = {
-            "device": "luffy", "address": "192.0.2.12", "port": 2380, "image": "ghcr.io/openbao/openbao:2.7.3",
+            "device": "luffy", "address": "192.0.2.12", "port": 2380,
+            "compose": nas_openbao_template("luffy", "https://bao.example", "192.0.2.12"),
             "agent": {"projects": ["periphery"], "url": "https://bao.example", "role_id": "fixture-role",
                       "secret_id": "fixture-secret", "config_b64": b64encode(b"{}").decode()},
         }
-        for scenario in ("migration", "failed-render", "different-mount", "additional-service"):
+
+        def verify_migration(scenario):
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 home = Path(directory)
                 root = home / ".config/docker/openbao"
@@ -296,8 +465,12 @@ class NasTest(unittest.TestCase):
                 }
                 if scenario == "different-mount":
                     details["mounts"][1]["Source"] = "/share/unrelated"
+                if scenario == "different-env":
+                    details["labels"]["com.docker.compose.project.environment_file"] = str(legacy / "unrelated.env")
+                if scenario == "migration-no-env":
+                    del details["labels"]["com.docker.compose.project.environment_file"]
                 cache = root / "compose/cache/periphery.env"
-                if scenario == "failed-render":
+                if scenario in {"failed-render", "failed-restore"}:
                     cache.parent.mkdir(parents=True)
                     cache.write_text("VALUE=stale\n")
                     cache.chmod(0o600)
@@ -305,24 +478,27 @@ class NasTest(unittest.TestCase):
 
                 def docker(*arguments):
                     if arguments[:2] == ("ps", "-aq"):
-                        return "fixture-id"
+                        return "" if "label=com.docker.compose.project=baseline" in arguments else "fixture-id"
                     if arguments[0] == "inspect":
                         return json.dumps(details)
                     if "config" in arguments:
+                        self.assertEqual("--env-file" in arguments, scenario != "migration-no-env")
                         return f"{name}\nunrelated" if scenario == "additional-service" else name
                     if "up" in arguments:
                         starts.append(arguments)
-                        if scenario == "migration":
+                        if scenario in {"migration", "migration-no-env"}:
                             cache.write_text("VALUE=fresh\n")
                             cache.chmod(0o600)
                     if "--status" in arguments:
+                        if scenario == "failed-restore" and str(old_compose) in arguments:
+                            return ""
                         return name
                     return ""
 
                 with (patch.object(Path, "home", return_value=home),
                       patch.object(nas_openbao, "docker", side_effect=docker),
                       patch.object(nas_openbao.time, "sleep")):
-                    if scenario == "migration":
+                    if scenario in {"migration", "migration-no-env"}:
                         self.assertTrue(nas_openbao.install(request)["migrated"])
                         self.assertEqual(len(starts), 1)
                         manifest = home / ".docker/compose/compose.openbao.yml"
@@ -330,8 +506,9 @@ class NasTest(unittest.TestCase):
                         self.assertEqual(service["volumes"][1]["source"], str(cache.parent))
                         self.assertIn(str(manifest), starts[0])
                         self.assertEqual(starts[0][-1], name)
-                    elif scenario == "failed-render":
-                        with self.assertRaisesRegex(ValueError, "previous agent was restored"):
+                    elif scenario in {"failed-render", "failed-restore"}:
+                        expected = "previous agent was restored" if scenario == "failed-render" else "could not be restored"
+                        with self.assertRaisesRegex(ValueError, expected):
                             nas_openbao.install(request)
                         self.assertEqual(len(starts), 2)
                         self.assertIn(str(old_compose), starts[1])
@@ -343,6 +520,10 @@ class NasTest(unittest.TestCase):
                         self.assertFalse(root.exists())
                 self.assertEqual(old_compose.read_text(), "original\n")
                 self.assertEqual(old_env.read_text(), "original\n")
+
+        for scenario in ("migration", "migration-no-env", "failed-render", "failed-restore", "different-mount",
+                         "different-env", "additional-service"):
+            verify_migration(scenario)
 
     def test_nas_storage_is_local_and_preview_leaves_the_share_unchanged(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -356,59 +537,6 @@ class NasTest(unittest.TestCase):
             (share / "komodo/data/other").symlink_to(share)
             with self.assertRaisesRegex(ValueError, "not a real directory"):
                 reconcile.nas_storage({"device": "other"}, share=share, create=True)
-
-    def test_native_monitoring_preserves_partial_and_existing_qts_projects(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            home = root / "home"
-            home.mkdir()
-            station = root / "station"
-            (station / "bin").mkdir(parents=True)
-            (root / "qpkg.conf").touch()
-            getcfg = root / "getcfg"
-            getcfg.write_text(f"""#!/bin/sh
-case "$2" in
-    Version) echo 5.2.11 ;;
-    Install_Path) echo {shlex.quote(str(station))} ;;
-esac
-""")
-            getcfg.chmod(0o700)
-            docker = station / "bin" / "docker"
-            docker.write_text("""#!/bin/sh
-case "$3" in
-    ps) printf '%s' "$FIXTURE_CONTAINER" ;;
-    inspect) printf '%s' "$FIXTURE_OWNER" ;;
-    compose) printf '%s\n' "$*" > "$FIXTURE_DOCKER_ARGS" ;;
-esac
-""")
-            docker.chmod(0o700)
-            script = (ssh.REMOTE / "nas.sh").read_text().replace("/sbin/getcfg", str(getcfg)).replace(
-                "/etc/config/qpkg.conf", str(root / "qpkg.conf"),
-            )
-            scope = {**os.environ, "HOME": str(home), "FIXTURE_DOCKER_ARGS": str(root / "calls"),
-                     "FIXTURE_CONTAINER": "", "FIXTURE_OWNER": ""}
-            data = '{"services":{"node-exporter":{"image":"fixture"}}}\n'
-
-            def invoke(action, argument, content=""):
-                return subprocess.run(
-                    ["/bin/sh", "-c", script, "onboardrr-nas", action, argument],
-                    env=scope, input=content, text=True, capture_output=True,
-                )
-
-            self.assertEqual(invoke("stage-monitoring", "existing", data).returncode, 8)
-            staged = invoke("stage-monitoring", "new", data)
-            self.assertEqual(staged.returncode, 0, staged.stderr)
-            source = Path(staged.stdout.strip().removeprefix("compose="))
-            self.assertEqual(source.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(invoke("stage-monitoring", "existing", data).returncode, 0)
-            self.assertEqual(invoke("stage-monitoring", "existing", data + "\n").returncode, 8)
-
-            scope.update(FIXTURE_CONTAINER="fixture-id", FIXTURE_OWNER="/someone-elses-compose.json")
-            self.assertEqual(invoke("start-monitoring", str(source)).returncode, 8)
-            self.assertFalse((root / "calls").exists())
-            scope["FIXTURE_OWNER"] = str(source)
-            self.assertEqual(invoke("start-monitoring", str(source)).returncode, 0)
-            self.assertIn("up --detach --no-recreate", (root / "calls").read_text())
 
     def test_nas_shell_probes_native_docker_and_prepares_the_home_idempotently(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -569,3 +697,211 @@ printf 'standalone %s %s\n' "$DOCKER_HOST" "$*"
         sudo.assert_called_once_with(None, 1000, None)
         run.assert_called_once_with(None, "inspect")
         self.assertEqual(preview["blockers"], ["Use --ask-become-pass with a QTS administrator to install Entware."])
+
+
+class NasOpenBaoAgentTest(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(Path, "home", return_value=self.home))
+        self.enterContext(patch.object(nas_openbao.time, "sleep"))
+        self.root = self.home / ".config/docker/openbao"
+        self.manifest = self.home / ".docker/compose/compose.openbao.yml"
+        self.cache = self.root / "compose/cache/config.env"
+        self.credentials = {"role_id": "fixture-role", "secret_id": "fixture-secret",
+                            "config_b64": b64encode(b"{}").decode()}
+        url = "https://bao.example"
+        self.request = {"device": "nas", "address": "192.0.2.12", "port": 2380,
+                        "compose": nas_openbao_template("nas", url, "192.0.2.12"),
+                        "agent": {**self.credentials, "projects": ["config"], "url": url}}
+
+    def standalone(self, *args):
+        if "up" in args:
+            self.cache.write_text("READY=1\n")
+            self.cache.chmod(0o600)
+        return "openbao-agent-compose" if "--services" in args else ""
+
+    def test_refreshing_only_the_compose_agent_keeps_the_komodo_agent_and_volumes(self):
+        existing = {"name": "secrets", "services": {"openbao-agent-komodo": {"image": "agent:1"}},
+                    "volumes": {"data": {"external": True}}}
+        self.manifest.parent.mkdir(parents=True)
+        nas_openbao.write_private(self.manifest, json.dumps(existing).encode())
+        with patch.object(nas_openbao, "docker", side_effect=self.standalone) as docker:
+            self.assertEqual(nas_openbao.install(self.request)["status"], "ready")
+        model = json.loads(self.manifest.read_text())
+        del model["services"]["openbao-agent-compose"]
+        self.assertEqual(model, existing)
+        up, = [call.args for call in docker.call_args_list if "up" in call.args]
+        self.assertNotIn("openbao-agent-komodo", up)
+
+    def test_foreign_compose_project_is_never_replaced_on_first_install(self):
+        self.manifest.parent.mkdir(parents=True)
+        for original in (b'{"name":"unrelated","services":{"database":{"image":"example:1"}}}',
+                         b'{"services":{"database":{"image":"example:1"}}}', b'{"services":[]}', b"malformed"):
+            with self.subTest(manifest=original), patch.object(nas_openbao, "docker", side_effect=self.standalone) as docker:
+                nas_openbao.write_private(self.manifest, original)
+                with self.assertRaisesRegex(ValueError, "Compose"):
+                    nas_openbao.install(self.request)
+                self.assertEqual(self.manifest.read_bytes(), original)
+                self.assertFalse((self.root / "compose/agent/secret-id").exists())
+                self.assertTrue(all(call.args[0] == "ps" for call in docker.call_args_list))
+
+    def test_invalid_second_agent_output_does_not_partially_rotate_first_agent_credentials(self):
+        with patch.object(nas_openbao, "docker", side_effect=self.standalone):
+            nas_openbao.install(self.request)
+            self.request["agent"]["secret_id"] = "replacement"
+            self.request["agent"]["komodo"] = self.credentials
+            rendered = self.root / "komodo/rendered/core.config.toml"
+            rendered.parent.mkdir(parents=True)
+            rendered.symlink_to(self.cache)
+            with self.assertRaisesRegex(ValueError, "private"):
+                nas_openbao.install(self.request)
+        self.assertEqual((self.root / "compose/agent/secret-id").read_text(), "fixture-secret\n")
+        self.assertFalse((self.root / "komodo/agent/secret-id").exists())
+
+    def test_short_agent_bind_uses_the_same_escaped_nas_path_as_the_long_form(self):
+        root = self.home / "volume$1"
+        model = self.request["compose"]
+        service = model["services"]["openbao-agent-compose"]
+        service["volumes"][0] = "${OPENBAO_AGENT_DIR}/agent:/agent:ro"
+        service["volumes"].append({"type": "tmpfs", "target": "/tmp"})
+        resolved = nas_openbao.agent_service("compose", model, root)
+        expected = str(root / "compose").replace("$", "$$")
+        self.assertEqual(resolved["volumes"][0], f"{expected}/agent:/agent:ro")
+        self.assertEqual(resolved["volumes"][1]["source"], f"{expected}/cache")
+        self.assertEqual(resolved["volumes"][2], {"type": "tmpfs", "target": "/tmp"})
+
+    def test_remote_protocol_hides_private_inputs_on_invalid_requests(self):
+        for malformed in ({"agent": self.credentials}, {"compose": {}, "agent": None}):
+            with (self.subTest(fields=sorted(malformed)), patch("sys.stdin", StringIO(json.dumps(malformed))),
+                  patch("sys.stdout", new_callable=StringIO) as output, patch("subprocess.check_output") as docker):
+                runpy.run_path(nas_openbao.__file__, run_name="__main__")
+                self.assertEqual(json.loads(output.getvalue()), {"error": "NAS OpenBao setup failed."})
+                docker.assert_not_called()
+
+    def test_baseline_agent_restarts_on_rotation_and_resumes_without_a_duplicate_stack(self):
+        name = "openbao-agent-compose"
+        actions = []
+        running = set()
+
+        def docker(*args):
+            if args[0] == "ps":
+                self.assertIn("label=com.docker.compose.project=baseline", args)
+                self.assertIn(f"label=com.docker.compose.service={name}", args)
+                return "agent-id"
+            if args[0] == "inspect":
+                return "true" if args[-1] in running else "false"
+            if args[0] in {"start", "restart"}:
+                actions.append(args)
+                running.add(args[1])
+                self.cache.write_text("READY=1\n")
+                self.cache.chmod(0o600)
+                return ""
+            self.fail(f"Unexpected Docker operation: {args[0]}")
+
+        with patch.object(nas_openbao, "docker", side_effect=docker):
+            self.assertEqual(nas_openbao.install(self.request)["status"], "ready")
+            nas_openbao.install(self.request)
+            running.clear()
+            nas_openbao.install(self.request)
+            self.request["agent"]["secret_id"] = "rotated-fixture"
+            nas_openbao.install(self.request)
+        self.assertEqual(actions, [("restart", name), ("start", name), ("restart", name)])
+        self.assertFalse(self.manifest.exists())
+        self.assertEqual((self.root / "compose/agent/secret-id").read_text(), "rotated-fixture\n")
+
+    def test_adding_komodo_to_a_mixed_installation_preserves_the_server_and_checks_both_renders(self):
+        self.request["agent"]["komodo"] = {**self.credentials, "role_id": "komodo-fixture"}
+        self.manifest.parent.mkdir(parents=True)
+        existing = {"services": {"openbao": {"image": "fixture"}}, "volumes": {"data": {}}}
+        self.manifest.write_text(json.dumps(existing))
+        self.manifest.chmod(0o600)
+        komodo = "openbao-agent-komodo"
+        rendered = self.root / "komodo/rendered/core.config.toml"
+
+        def docker(*args):
+            if args[0] == "ps":
+                return "id" if "label=com.docker.compose.service=openbao-agent-compose" in args else ""
+            if args[0] == "inspect":
+                return "true"
+            if args[0] == "restart":
+                self.cache.write_text("READY=1\n")
+                self.cache.chmod(0o600)
+            if args[0] == "compose" and "up" in args:
+                self.assertEqual(args[-1], komodo)
+                self.assertNotIn("openbao-agent-compose", args)
+            return komodo if "--services" in args else ""
+
+        with patch.object(nas_openbao, "docker", side_effect=docker):
+            with self.assertRaisesRegex(ValueError, "could not verify"):
+                nas_openbao.install(self.request)
+            rendered.write_text("ready=true\n")
+            rendered.chmod(0o600)
+            self.assertEqual(nas_openbao.install(self.request)["status"], "ready")
+        result = json.loads(self.manifest.read_text())
+        self.assertIn(komodo, result["services"])
+        del result["services"][komodo]
+        self.assertEqual(result, existing)
+
+    def test_unsafe_cache_or_credential_paths_block_before_starting_any_agent(self):
+        base = self.root / "compose"
+        folder = base / "agent"
+        folder.mkdir(parents=True)
+        external = self.home / "unrelated"
+        external.write_text("unchanged")
+        external.chmod(0o600)
+        secret = folder / "secret-id"
+        secret.symlink_to(external)
+        with patch.object(nas_openbao, "docker", return_value="") as docker:
+            with self.assertRaisesRegex(ValueError, "private"):
+                nas_openbao.install(self.request)
+            secret.unlink()
+            self.cache.write_text("EXISTING=1\n")
+            self.cache.chmod(0o644)
+            with self.assertRaisesRegex(ValueError, "private"):
+                nas_openbao.install(self.request)
+            folder.chmod(0o777)
+            with self.assertRaisesRegex(ValueError, "protected"):
+                nas_openbao.install(self.request)
+            folder.chmod(0o700)
+            self.request["agent"]["projects"] = ["../other"]
+            with self.assertRaisesRegex(ValueError, "render name"):
+                nas_openbao.install(self.request)
+        self.assertTrue(all(call.args[0] == "ps" for call in docker.call_args_list))
+        self.assertEqual(external.read_text(), "unchanged")
+        self.assertEqual(self.cache.read_text(), "EXISTING=1\n")
+
+    def test_existing_agent_must_be_unique_and_belong_to_the_expected_secrets_manifest(self):
+        labels = {"com.docker.compose.project": "secrets", "com.docker.compose.service": "openbao-agent-compose",
+                  "com.docker.compose.project.config_files": str(self.manifest)}
+
+        def existing():
+            return nas_openbao.legacy_deployment(self.root, "compose", self.manifest)
+
+        with patch.object(nas_openbao, "docker") as docker:
+            docker.side_effect = ["first second"]
+            with self.assertRaisesRegex(ValueError, "Multiple containers"):
+                existing()
+            for key, value in (("project", "unrelated"), ("service", "other"), ("project.config_files", "/other.yml")):
+                details = {"labels": {**labels, f"com.docker.compose.{key}": value}}
+                docker.side_effect = ["first", json.dumps(details)]
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Cannot migrate"):
+                    existing()
+            docker.side_effect = ["first", json.dumps({"labels": labels})]
+            self.assertIsNone(existing())
+        self.assertTrue(all(call.args[0] in {"ps", "inspect"} for call in docker.call_args_list))
+
+    def test_local_docker_excludes_controller_overrides_and_redacts_process_errors(self):
+        overrides = dict.fromkeys(("DOCKER_CONTEXT", "DOCKER_HOST", "COMPOSE_FILE", "COMPOSE_PROJECT_NAME", "HOSTNAME"),
+                                  "foreign")
+        with (
+            patch.dict(os.environ, overrides, clear=True),
+            patch.object(subprocess, "check_output", side_effect=["agent\n", OSError("private-fixture")]) as run,
+        ):
+            self.assertEqual(nas_openbao.docker("ps"), "agent")
+            environment = run.call_args.kwargs["env"]
+            self.assertFalse(overrides.keys() & environment.keys())
+            self.assertEqual(environment["DOCKER_CONFIG"], str(self.home / ".docker"))
+            self.assertEqual(environment["COMPOSE_REMOVE_ORPHANS"], "false")
+            with self.assertRaisesRegex(ValueError, "Container Station") as error:
+                nas_openbao.docker("ps")
+            self.assertNotIn("private-fixture", str(error.exception))

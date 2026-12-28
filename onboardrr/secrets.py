@@ -9,7 +9,6 @@ from pathlib import Path
 from .http_json import HttpStatusError, JsonService
 from .inventory import HOST_LABEL
 
-
 PATH_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
 INTEGRATION_FIELDS = {
     "komodo": {"api_key": "ONBOARDRR_KOMODO_API_KEY", "api_secret": "ONBOARDRR_KOMODO_API_SECRET"},
@@ -24,18 +23,27 @@ SPLIT_RECORD_PATHS = {
 }
 
 
-def deployment_layout():
-    layout = os.environ.get("ONBOARDRR_BAO_LAYOUT", "legacy")
-    if layout not in {"legacy", "split"}:
+def _checked_layout(layout):
+    if layout not in ("legacy", "split"):
         raise ValueError("Set ONBOARDRR_BAO_LAYOUT to legacy or split.")
     return layout
+
+
+def deployment_layout():
+    return _checked_layout(os.environ.get("ONBOARDRR_BAO_LAYOUT", "legacy"))
+
+
+def _checked_mount(mount):
+    if not isinstance(mount, str) or not PATH_SEGMENT.fullmatch(mount):
+        raise ValueError("Use a single valid OpenBao mount name.")
+    return mount
 
 
 def deployment_kv_path(mount, path, *, metadata=False, layout="legacy"):
     parts = path.split("/")
     if not all(PATH_SEGMENT.fullmatch(part) for part in parts):
         raise ValueError("Invalid OpenBao secret path.")
-    if layout == "split":
+    if _checked_layout(layout) == "split":
         kind = parts[1] if parts[0] == "deployments" and len(parts) > 2 else None
         if kind in {"compose-agent", "compose", "periphery"}:
             mount = "hosts"
@@ -49,7 +57,7 @@ def deployment_kv_path(mount, path, *, metadata=False, layout="legacy"):
         else:
             raise ValueError("No dedicated OpenBao path is defined for this deployment record.")
     operation = "metadata" if metadata else "data"
-    return f"{mount}/{operation}/{path}"
+    return f"{_checked_mount(mount)}/{operation}/{path}"
 
 
 def token_file(path, *, service="OpenBao"):
@@ -60,19 +68,23 @@ def token_file(path, *, service="OpenBao"):
         content = stream.read(8193)
     if len(content) > 8192:
         raise ValueError(f"The {service} token file is too large.")
-    token = content.decode("ascii").strip()
-    if not token or not token.isascii() or any(not 33 <= ord(character) <= 126 for character in token):
+    token = content.strip()
+    if not token or any(not 33 <= byte <= 126 for byte in token):
         raise ValueError(f"The {service} token file does not contain a valid token.")
-    return token
+    return token.decode("ascii")
+
+
+def _kv_version(version):
+    if type(version) is not int or version < 1:
+        raise ValueError("OpenBao requires a valid positive KV version.")
+    return version
 
 
 class OpenBao:
     def __init__(self, url, mount, token, *, layout="legacy"):
-        if not PATH_SEGMENT.fullmatch(mount):
-            raise ValueError("Use a single valid OpenBao mount name.")
+        self.mount = _checked_mount(mount)
         self.service = JsonService("OpenBao", url)
-        self.mount = mount
-        self.layout = layout
+        self.layout = _checked_layout(layout)
         self.headers = {"X-Vault-Token": token}
 
     def _kv_path(self, path, *, metadata=False):
@@ -104,9 +116,7 @@ class OpenBao:
         record = self._read_record(path)
         metadata = record.get("metadata")
         version = metadata.get("version") if isinstance(metadata, dict) else None
-        if type(version) is not int or version < 1:
-            raise ValueError("OpenBao did not return a valid KV version.")
-        return {field: record["data"][field] for field in fields if field in record["data"]}, version
+        return {field: record["data"][field] for field in fields if field in record["data"]}, _kv_version(version)
 
     def create(self, path, fields):
         self.service.request(
@@ -131,7 +141,7 @@ class OpenBao:
         self.service.request(
             "PATCH", self._kv_path(path),
             headers={**self.headers, "Content-Type": "application/merge-patch+json"}, operation="KV patch",
-            data={"options": {"cas": version}, "data": fields},
+            data={"options": {"cas": _kv_version(version)}, "data": fields},
         )
 
 
@@ -170,31 +180,42 @@ def configured_newt_openbao():
     return OpenBao(url, mount, token_file(Path(token_path).expanduser()))
 
 
+def _host_ip_path(name):
+    if not isinstance(name, str) or not HOST_LABEL.fullmatch(name):
+        raise ValueError("The device name must be a DNS label.")
+    return f"{name}/IP"
+
+
+def _host_ipv4(path, value):
+    if isinstance(value, str):
+        try:
+            return str(IPv4Address(value))
+        except ValueError:
+            pass
+    raise ValueError(f"Set hosts/{path} to the host's IPv4 address.")
+
+
 def stored_host_ipv4(name, *, nas_client=False):
+    path = _host_ip_path(name)
     bao = configured_openbao(mount="hosts")
     if bao is None:
         return None
     keys = ("value", "nas_client_ipv4") if nas_client else ("value",)
     try:
-        fields, _ = bao.fields_with_version(f"{name}/IP", *keys)
+        fields, _ = bao.fields_with_version(path, *keys)
     except HttpStatusError as error:
         if error.status == 404:
             return None
         raise
     value = fields.get("nas_client_ipv4", fields.get("value")) if nas_client else fields.get("value")
-    if not isinstance(value, str):
-        raise ValueError(f"Set hosts/{name}/IP to the host's IPv4 address.")
-    return str(IPv4Address(value))
+    return _host_ipv4(path, value)
 
 
 def publish_host_ipv4(bao, name, ipv4, *, nas_client=None):
-    if not HOST_LABEL.fullmatch(name):
-        raise ValueError("The device name must be a DNS label.")
-    address = str(IPv4Address(ipv4))
-    desired = {"value": address}
+    path = _host_ip_path(name)
+    desired = {"value": _host_ipv4(path, ipv4)}
     if nas_client is not None:
-        desired["nas_client_ipv4"] = str(IPv4Address(nas_client))
-    path = f"{name}/IP"
+        desired["nas_client_ipv4"] = _host_ipv4(path, nas_client)
     for attempt in range(3):
         try:
             try:

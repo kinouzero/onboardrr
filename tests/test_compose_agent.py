@@ -7,45 +7,21 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-import yaml
-
-from onboardrr.compose_agent import BOOTSTRAP_FIELDS, MANAGED_AUTH, MANAGED_POLICY, configured_compose_agent
+from onboardrr.compose_agent import (
+    BOOTSTRAP_FIELDS,
+    MANAGED_AUTH,
+    MANAGED_POLICY,
+    configured_compose_agent,
+)
+from onboardrr.compose_templates import nas_openbao_template, openbao_agent_template
 from onboardrr.http_json import HttpStatusError
 from onboardrr.linux import prepare_linux
 
 
 class ComposeAgentTest(unittest.TestCase):
     def test_agent_compose_preserves_labels_and_selects_the_host_transport(self):
-        try:
-            import jinja2
-        except ImportError:
-            self.skipTest("Install the provisioning requirements to render the Ansible template.")
-
-        template_path = (Path(__file__).resolve().parents[1] / "provisioning/roles/linux/templates"
-                         / "openbao-agent.compose.yaml.j2")
-        environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
-        environment.filters["to_json"] = json.dumps
-        environment.filters["from_json"] = json.loads
-        environment.globals.update(
-            onboardrr_compose_agent={"url": "https://bao.example"},
-            onboardrr_openbao_host_ip="192.0.2.12",
-            onboardrr_openbao_docker_api_port=2381,
-        )
-        template = environment.from_string(template_path.read_text())
-        endpoints = yaml.safe_load((template_path.parent.parent / "defaults/main.yml").read_text())[
-            "onboardrr_openbao_internal_endpoints"
-        ]
-        unified = yaml.safe_load(template.render(
-            onboardrr_name="zero", onboardrr_openbao_internal_endpoint=endpoints["zero"],
-            onboardrr_kuma={"stdout": '{"local":true}'},
-            onboardrr_account=["", "1001", "1002"], onboardrr_agent_specs=[
-                {"variant": "compose", "directory": "/home/operator/compose", "output": "cache"},
-                {"variant": "komodo", "directory": "/home/operator/komodo", "output": "rendered"},
-            ],
-        ))
+        unified = openbao_agent_template()
         self.assertEqual(set(unified["services"]), {"openbao-agent-compose", "openbao-agent-komodo"})
-        self.assertEqual(unified["services"]["openbao-agent-komodo"]["volumes"][1]["source"],
-                         "/home/operator/komodo/rendered")
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             for output in ("agent", "cache", "rendered"):
@@ -67,53 +43,33 @@ class ComposeAgentTest(unittest.TestCase):
                         configuration = configuration.replace(prefix, str(root) + prefix)
                     config.write_text(configuration)
                     command = ["sh", "-c", script.replace("$$", "$")]
-                    self.assertEqual(subprocess.run(command).returncode, 1)
+                    self.assertEqual(subprocess.run(command, check=False).returncode, 1)
                     for path in paths:
                         (root / path).write_text("fixture")
-                    self.assertEqual(subprocess.run(command).returncode, 0)
+                    self.assertEqual(subprocess.run(command, check=False).returncode, 0)
                     (root / paths[-1]).write_text("")
-                    self.assertEqual(subprocess.run(command).returncode, 1)
-        for host, kuma_local in (("zero", False), ("lab", True)):
-            for variant, output, releases in (
-                ("compose", "cache", "moghtech/komodo"),
-                ("komodo", "rendered", "openbao/openbao"),
-            ):
+                    self.assertEqual(subprocess.run(command, check=False).returncode, 1)
+        for host in ("zero", "lab"):
+            compose = nas_openbao_template(host, "https://bao.example", "192.0.2.12")
+            self.assertEqual(compose["name"], "secrets")
+            for variant, output in (("compose", "cache"), ("komodo", "rendered")):
                 with self.subTest(host=host, variant=variant):
                     name = f"openbao-agent-{variant}"
-                    compose = yaml.safe_load(template.render(
-                        onboardrr_name=host, onboardrr_agent_variant=variant,
-                        onboardrr_kuma={"stdout": json.dumps({"local": kuma_local})},
-                        onboardrr_openbao_internal_endpoint=endpoints.get(host, {}),
-                        onboardrr_account=["", "1001", "1002"], onboardrr_agent_output=output,
-                        onboardrr_agent_directory=f"/home/operator/.config/docker/openbao/{variant}",
-                    ))
-                    self.assertEqual(compose["name"], "secrets")
-                    self.assertEqual(list(compose["services"]), [name])
                     service = compose["services"][name]
                     self.assertEqual(service["container_name"], name)
-                    self.assertEqual(service["user"], "1001:1002")
                     self.assertEqual(service["volumes"][1]["target"], f"/{output}")
-                    if host == "zero":
-                        self.assertEqual(service["networks"], ["openbao"])
-                        self.assertEqual(compose["networks"], {"openbao": {"external": True, "name": "zero"}})
-                        self.assertNotIn("network_mode", service)
-                    else:
-                        self.assertNotIn("networks", compose)
-                        self.assertEqual(service.get("network_mode"), "bridge" if variant == "compose" else None)
                     labels = service["labels"]
-                    endpoint = ('"socket", "/var/run/docker.sock"' if kuma_local
-                                else '"tcp", "http://192.0.2.12:2381"')
                     self.assertEqual(labels, {
-                        "docker.stack": "secrets",
+                        "docker.stack": "baseline",
                         "homepage.href": "https://bao.example",
                         "homepage.group": f"Docker {host}",
                         "homepage.icon": "sh-openbao",
                         "homepage.name": name,
-                        "komodo.skip": None,
-                        "kuma.__docker": f'"{host}", {endpoint}',
+                        "komodo.skip": "",
+                        "kuma.__docker": f'"{host}", "192.0.2.12"',
                         "wud.display.icon": "sh-openbao",
                         "wud.display.name": name,
-                        "wud.link.template": f"https://github.com/{releases}/releases",
+                        "wud.link.template": "https://github.com/openbao/openbao/releases",
                         "wud.tag.include": r"^\d+\.\d+\.\d+$$",
                     })
 

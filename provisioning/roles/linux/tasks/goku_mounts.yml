@@ -1,11 +1,16 @@
 ---
-- name: Select the base Goku mounts
+- name: Initialize the optional mount list
+  ansible.builtin.set_fact:
+    onboardrr_goku_mounts: []
+
+- name: Add the explicitly configured legacy NFS mount
   ansible.builtin.set_fact:
     onboardrr_goku_mounts:
       - path: "/share/docker/komodo/data/{{ onboardrr_name }}"
         source: "{{ onboardrr_nfs_source }}"
         fstype: nfs4
         options: _netdev,nofail,vers=4
+  when: onboardrr_nfs_source is defined
 
 - name: Add optional server mounts
   ansible.builtin.set_fact:

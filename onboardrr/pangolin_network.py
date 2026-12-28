@@ -8,6 +8,7 @@ from .host_resolution import resolve_addresses
 from .inventory import HOST_LABEL
 from .secrets import stored_host_ipv4
 from .storage import provisioning_lock
+from .validation import require_type
 
 
 def destination_ipv4(device, ipv4):
@@ -31,15 +32,18 @@ def destination_ipv4(device, ipv4):
 def list_records(api, route, field, id_field):
     records = {}
     page = 1
+    expected_page_info = None
     while True:
         data = api.request("GET", f"{route}?page={page}&pageSize=100", f"list {route}")
-        batch = data.get(field)
-        pagination = data.get("pagination")
-        if not isinstance(batch, list) or not isinstance(pagination, dict):
-            raise ValueError(f"Pangolin returned an invalid {route} page.")
+        invalid = f"Pangolin returned an invalid {route} page."
+        batch = require_type(data.get(field), list, invalid)
+        pagination = require_type(data.get("pagination"), dict, invalid)
         total, size = pagination.get("total"), pagination.get("pageSize")
+        if page == 1:
+            expected_page_info = total, size
         if (type(total) is not int or total < 0 or type(size) is not int or size < 1
-                or pagination.get("page") != page or len(batch) != min(size, max(0, total - len(records)))):
+                or (total, size) != expected_page_info or type(pagination.get("page")) is not int
+                or pagination["page"] != page or len(batch) != min(size, total - len(records))):
             raise ValueError(f"Pangolin returned inconsistent {route} pagination.")
         for record in batch:
             identifier = record.get(id_field) if isinstance(record, dict) else None
@@ -107,7 +111,7 @@ def detach_private_host_routes(api, name, site_id, expected_count, *, owned_rout
             result = api.service.request(
                 "DELETE", f"/v1/private-resource/{identifier}", headers=api.headers, operation="retire owned private host",
             )
-            if result.get("success") is not True:
+            if not isinstance(result, dict) or result.get("success") is not True:
                 raise ValueError("Pangolin did not confirm removal of the owned private host.")
         else:
             update_private_host_sites(api, identifier, resources[identifier], sites - {site_id})
@@ -152,7 +156,9 @@ def configure_private_network(api, device, site, *, database, ipv4=None, apply=F
     with lock:
         sites = list_records(api, "sites", "sites", "siteId")
         newt_sites = {identifier: item for identifier, item in sites.items() if item.get("type") == "newt"}
-        if site_id not in newt_sites:
+        current = newt_sites.get(site_id, {})
+        if not any(isinstance(label, str) and label.casefold() == name.casefold()
+                   for label in (current.get("name"), current.get("niceId"))):
             raise ValueError("The device must have a Newt site in this Pangolin organization.")
         site_names = {
             label.casefold()

@@ -6,9 +6,10 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from onboardrr.goku_export import ensure_goku_export, retire_goku_export
-from onboardrr.inventory import Inventory, PROFILE
+from onboardrr.inventory import PROFILE, Inventory
+from onboardrr.periphery import stage_goku_files
 from onboardrr.primary_storage import StorageEndpoint
-from onboardrr.runs import ResourceKind
+from onboardrr.runs import Ownership, Resource, ResourceKind, RunStore
 
 
 class GokuExportCredentialsTest(unittest.TestCase):
@@ -102,7 +103,7 @@ fi
     def operation(self, mode):
         return subprocess.run(
             ["sh", "-c", self.script, "--", "lab", "192.168.1.55", mode],
-            env={**os.environ, "QTS_FIXTURE": str(self.root)}, capture_output=True, text=True,
+            env={**os.environ, "QTS_FIXTURE": str(self.root)}, capture_output=True, text=True, check=False,
         )
 
     def test_disable_both_qts_aliases_and_preserve_shared_exports(self):
@@ -198,11 +199,25 @@ esac
         }.items():
             self.script = self.script.replace(original, str(replacement))
 
-    def operation(self, client="192.168.1.55"):
+    def operation(self, client="192.168.1.55", *, local=False):
+        mode = ["local"] if local else []
         return subprocess.run(
-            ["sh", "-c", self.script, "--", "lab", client, "1000", "100"],
-            env={**os.environ, "QTS_FIXTURE": str(self.root)}, capture_output=True, text=True,
+            ["sh", "-c", self.script, "--", "lab", client, "1000", "100", *mode],
+            env={**os.environ, "QTS_FIXTURE": str(self.root)}, capture_output=True, text=True, check=False,
         )
+
+    def test_primary_nas_creates_only_local_storage_and_refuses_symlinks(self):
+        for status in ("created-directory", "ready"):
+            result = self.operation(local=True)
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, status), result.stderr)
+        directory = self.root / "data/lab"
+        directory.rmdir()
+        directory.symlink_to(self.root, target_is_directory=True)
+        self.assertEqual(self.operation(local=True).returncode, 13)
+        self.assertEqual(self.operation().returncode, 13)
+        self.assertFalse(self.alias.exists())
+        self.assertFalse((self.root / "Access-lab").exists())
+        self.assertEqual(self.exports.read_text(), self.shared)
 
     def test_creates_the_data_directory_and_dedicated_export_then_reuses_it(self):
         created = self.operation()
@@ -224,3 +239,125 @@ esac
         self.assertEqual((self.root / "Access-lab").read_text(), "FALSE\n")
         self.assertEqual(self.exports.read_text(), self.shared)
         self.assertTrue((self.root / "data/lab").is_dir())
+
+
+class GokuExportLifecycleTest(unittest.TestCase):
+    def setUp(self):
+        self.database = Path(self.enterContext(TemporaryDirectory())) / "inventory.sqlite3"
+        self.device = Inventory(self.database).add("lab", "lab.local", "operator", 22, PROFILE)
+        self.runs = RunStore(self.database)
+        self.run_id = self.runs.open("lab")["id"]
+        for step in ("ssh", "komodo-registration"):
+            self.runs.complete_step(self.run_id, step)
+        self.endpoint = StorageEndpoint("keeper.local", "192.168.1.20", "keeper", "operator", 2222)
+        self.client = "192.168.1.55"
+        self.enterContext(patch.dict(os.environ, {"ONBOARDRR_BAO_LAYOUT": "split"}))
+        self.send = self.enterContext(patch("onboardrr.goku_export.subprocess.run"))
+        self.detached = self.enterContext(patch("onboardrr.goku_export.check_host_mounts", return_value=True))
+        self.bao = self.enterContext(patch("onboardrr.goku_export.configured_openbao"))
+        self.bao.return_value.read.return_value = ("operator", "fixture-password")
+
+    def stage(self):
+        return stage_goku_files(self.device, self.client, self.endpoint, self.runs, nfs_export="/onboardrr-lab")
+
+    def record_mount(self):
+        self.runs.complete_step(self.run_id, "goku-files")
+        self.runs.record_resource(self.run_id, "linux", Resource(
+            ResourceKind.MOUNT, "/share/docker/komodo/data/lab", Ownership.CREATED,
+        ))
+
+    def retire(self, *, apply=True):
+        return retire_goku_export(self.database, self.device, self.endpoint, self.client, known_hosts=None,
+                                  public_key=Path("fixture.pub"), apply=apply, password=None)
+
+    def test_sudo_fallback_creates_then_removes_only_the_owned_export_and_can_retry(self):
+        self.send.side_effect = [
+            subprocess.CompletedProcess([], status, stdout=result + "\n") for status, result in (
+                (77, ""), (0, "created-directory"), (0, "eligible"), (77, ""), (0, "removed"), (0, "absent"),
+            )
+        ]
+        self.assertEqual(self.stage()["nfs_export"], "/onboardrr-lab")
+        with self.assertRaisesRegex(ValueError, "does not own"):
+            self.retire()
+        self.record_mount()
+        self.assertEqual(self.retire(apply=False)["status"], "eligible")
+        self.detached.assert_not_called()
+        self.assertEqual(self.retire()["status"], "removed")
+        self.assertEqual(self.retire()["status"], "absent")
+        self.assertEqual(self.detached.call_count, 2)
+        self.assertEqual(self.bao.return_value.read.call_count, 2)
+        self.bao.return_value.read.assert_called_with("deployments/storage/keeper", "smb_username", "smb_password")
+        self.assertEqual([call.kwargs["input"] for call in self.send.call_args_list],
+                         ["", "fixture-password\n", "", "", "fixture-password\n", ""])
+        for request in self.send.call_args_list:
+            self.assertNotIn("fixture-password", " ".join(request.args[0]))
+            self.assertIn("StrictHostKeyChecking=yes", request.args[0])
+        self.assertIn("sudo -S", self.send.call_args_list[1].args[0][-1])
+
+    def test_custom_export_is_left_under_operator_control(self):
+        result = stage_goku_files(self.device, self.client, self.endpoint, self.runs, nfs_export="/existing/share")
+        self.assertEqual(result["files"], [])
+        self.assertEqual(self.runs.show(self.run_id)["resources"], [])
+        self.send.assert_not_called()
+        self.bao.assert_not_called()
+
+    def test_reused_directory_cannot_be_removed_even_with_a_created_mount(self):
+        self.send.return_value = subprocess.CompletedProcess([], 0, stdout="ready")
+        self.stage()
+        self.record_mount()
+        with self.assertRaisesRegex(ValueError, "does not own"):
+            self.retire()
+        self.send.assert_called_once()
+        self.detached.assert_not_called()
+        self.bao.assert_not_called()
+
+    def test_failed_setup_keeps_the_stage_pending_and_never_claims_an_export(self):
+        for result, reason in (
+            (subprocess.TimeoutExpired("ssh", 90), "over SSH"),
+            (subprocess.CompletedProcess([], 13), "access policy"),
+            (subprocess.CompletedProcess([], 14), "roll back"),
+            (subprocess.CompletedProcess([], 0, stdout="invalid"), "NFS export"),
+            (subprocess.CompletedProcess([], 78), "does not match"),
+        ):
+            self.send.side_effect = [result]
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                self.stage()
+        self.assertEqual(self.runs.show(self.run_id)["next_step"], "goku-files")
+        self.assertEqual(self.runs.show(self.run_id)["resources"], [])
+        self.bao.assert_not_called()
+
+    def test_invalid_fallback_credentials_do_not_trigger_a_second_request(self):
+        self.send.return_value = subprocess.CompletedProcess([], 77)
+        self.bao.return_value.read.side_effect = [("invalid user", "fixture"), ("operator", "fixture\n")]
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError, "invalid for QTS"):
+                self.stage()
+        self.bao.return_value = None
+        with self.assertRaisesRegex(ValueError, "Configure OpenBao"):
+            self.stage()
+        self.assertEqual(self.send.call_count, 3)
+        self.assertTrue(all(call.kwargs["input"] == "" for call in self.send.call_args_list))
+
+    def test_retirement_surfaces_only_recognized_qts_errors(self):
+        self.send.side_effect = [
+            subprocess.CompletedProcess([], 0, stdout="created-directory"),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="Goku export rollback failed.\n"),
+            subprocess.CompletedProcess([], 1, stdout="", stderr="sensitive"),
+            subprocess.TimeoutExpired("ssh", 90),
+        ]
+        self.stage()
+        self.record_mount()
+        for reason in ("rollback failed", "Check QTS access", "over SSH"):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason) as error:
+                self.retire()
+            self.assertNotIn("sensitive", str(error.exception))
+
+    def test_local_directory_setup_is_distinct_from_export_and_validates_input_before_ssh(self):
+        for name, address in (("../lab", self.client), ("lab", "127.0.0.1")):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                ensure_goku_export(self.endpoint, name, address)
+        self.send.assert_not_called()
+        self.send.return_value = subprocess.CompletedProcess([], 1)
+        with self.assertRaisesRegex(ValueError, "local Periphery directory"):
+            ensure_goku_export(self.endpoint, "keeper", self.endpoint.mount_host, local=True)
+        self.assertIn('"$(id -g)" local', self.send.call_args.args[0][-1])

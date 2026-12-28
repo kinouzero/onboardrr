@@ -1,0 +1,77 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  pangolin-error-page:
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD, wget, -T, '3', -q, -O, /dev/null, 'http://127.0.0.1:8080/unavailable.html']
+      timeout: 5s
+    image: nginx:stable-alpine@sha256:8eb04fe3b385090e9aa02961f77398ad09b6bf33ab07f6669a5bb7acce22c0d3
+    labels:
+      docker.stack: pangolin
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    networks:
+      - default
+    read_only: true
+    restart: always
+    tmpfs:
+      - /var/cache/nginx:nosuid,nodev,size=16m
+      - /var/run:nosuid,nodev,size=4m
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_ERROR_ROOT:?Set the Pangolin error page directory}/index.html
+        target: /usr/share/nginx/html/index.html
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_ERROR_ROOT:?Set the Pangolin error page directory}/nginx.conf
+        target: /etc/nginx/conf.d/default.conf
+        type: bind
+
+  pangolin-sql:
+    cap_drop:
+      - ALL
+    cpus: 0.2
+    healthcheck:
+      interval: 15s
+      retries: 3
+      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 4s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: pangolin
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 160m
+    networks:
+      default:
+        mac_address: ${PANGOLIN_SQL_RELAY_MAC:-}
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/pangolin-primary-relay.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_PRIMARY_ROOT:?Set the local Pangolin SQL runtime root}/runtime/relay-sql-ca.crt
+        target: /run/database/sql-ca.crt
+        type: bind

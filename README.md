@@ -1,9 +1,19 @@
 # Onboardrr
 
-Onboardrr is a self-hosted controller for preparing Linux devices and enrolling
-them in Komodo and Pangolin. The CLI manages device inventory and run records,
-previews a target over SSH, enrolls its operator key, and prepares its Komodo
-registration. The Linux preparation playbook is available for test devices.
+Onboardrr prepares Raspberry Pis, Linux servers, and QNAP NAS devices over
+SSH. Use the terminal wizard or CLI to deploy local Docker Compose services,
+register hosts with Komodo, Pangolin, and monitoring tools, and retire
+managed resources.
+
+The [architecture guide](docs/architecture.md) explains where Onboardrr
+stores state and how installation and recovery work. The
+[integration guide](docs/integrations.md) covers configuration and commands.
+
+The [offline recovery kit](infrastructure/onboard/README.md) runs RustFS,
+Portabase and Zerobyte on an isolated Docker host when the primary server
+is unavailable. Keep a separate copy of the kit and the pinned images.
+See [infrastructure files](infrastructure/README.md) for what belongs in
+the public repository and what to back up privately.
 
 ## Install and launch
 
@@ -22,6 +32,12 @@ with Python 3.11 or later and the dependencies in `requirements.txt`.
 Linux provisioning and Wi-Fi require an external `ansible-playbook` and
 the collections in [provisioning/collections.yml](provisioning/collections.yml).
 
+Edit the source templates for generated Docker Compose manifests in
+[provisioning/templates/compose](provisioning/templates/compose).
+The [integration guide](docs/integrations.md#edit-the-compose-templates)
+lists the files used by each action and explains how to use them from an
+installed copy of Onboardrr.
+
 ### Download GitHub releases
 
 Download a wheel or a native archive from [GitHub Releases](https://github.com/kinouzero/onboardrr/releases).
@@ -31,7 +47,7 @@ x86-64 and ARM64 on Ubuntu 22.04 and macOS Intel and Apple Silicon on macOS
 Python distributions to PyPI. A manual run on `master` builds preview
 artifacts. Each binary archive and wheel includes a SHA-256 checksum.
 
-Install the wheel with `pipx install ./onboardrr-0.1.2-py3-none-any.whl`.
+Install the wheel with `pipx install ./onboardrr-0.1.3-py3-none-any.whl`.
 For a native archive, extract it and run `./onboardrr` or put the executable
 in a directory on your `PATH`.
 
@@ -74,20 +90,31 @@ unavailable. Ivory is the light theme. Press **F7** to cycle through
 Graphite, Ivory, and automatic mode for the current session.
 
 The app opens on **Home**, where the selected host's checkpoint and
-shortcuts to the wizard, Compose updates, and history are visible.
+shortcuts to the wizard, Compose updates, maintenance, and history are visible.
 Select **Home** in the top bar to return from any subpage, including the
-wizard and results.
+wizard and results. Narrow terminals show the inventory on Home to leave
+more space for the active form.
 Use **F2** to add a host, or **F3** to return to the inventory and **Enter** to
-open the selected host's guided step. Use **Ctrl+P** to search for a screen or
-action for the selected host. Use **Edit profile** from the host list or the
+open the selected host's guided step. Select **Commands** or press **Ctrl+P**
+to search the actions available for that host. Type a few words, such as
+`wifi` or `zerobyte restore`. Use the arrow keys to highlight an action
+and **Enter** to open its form. **Esc** cancels the search.
+Use **Edit profile** from the host list or the
 palette to correct the profile. Profile changes keep the host's identity and history.
 Switching between Linux and QNAP starts a new workflow when the host already
 has a provisioning run. **Continue** shows the next action for its profile
 and saved checkpoint. Choose **Steps** for a different provisioning action.
 Use **Preview** to check readiness and **Apply** to confirm changes.
 **Steps** lists actions in execution order. **Install Docker**
-includes Docker Hub authentication. **Configure Goku** prepares the
-deployment files, the NFS export, and the SMB and NFS mounts.
+includes Docker Hub authentication. Periphery uses the host's local
+Docker volume on every profile. New hosts do not need a NAS share.
+
+In the **Wizard**, choose **Install** or **Uninstall** and use **Space** or a
+click to toggle components. The counter shows how many are selected. Choose
+**Continue** to configure them, then **Review** to check the SSH target and
+the list of operations. Use **Back** to edit the selection before running it.
+If the host's address, SSH settings, or profile changes while the form is
+open, press **F5** and review the refreshed settings before retrying.
 
 Use **Maintenance → Pair the operator router** to link Onboardrr with the
 router. The Freebox OS connector asks for approval on the Freebox display.
@@ -113,6 +140,11 @@ The default provider and address are Freebox OS and
 `ONBOARDRR_ROUTER_PROVIDER` and `ONBOARDRR_ROUTER_URL`. Freebox OS is the
 currently supported provider. Its HTTPS connection uses the trust roots
 published in the [Freebox OS API documentation](https://dev.freebox.fr/sdk/os/).
+When DNS cannot resolve the router locally, set `router_lan_ip` or
+`ONBOARDRR_ROUTER_LAN_IP` to its private IPv4 address. This changes only
+the connection destination. TLS verification, the HTTPS origin, and the
+router identity check stay enabled. Update or remove the override when
+replacing the router, then pair the new device.
 The CLI equivalents are:
 
 ```sh
@@ -129,6 +161,12 @@ opt-in in **Auto**. Apply mounts it at `~/ssd` in the SSH user's home on the
 Raspberry Pi and adds a UUID entry for systemd automount. Boot can continue
 if the drive is disconnected.
 Unmount a volume already mounted at another location before applying.
+If two connected volumes share a filesystem UUID, disconnect the duplicate
+and reload the device list before mounting, unmounting, or formatting.
+Onboardrr checks the target directory again before starting the mount.
+If another process edits `/etc/fstab` during the operation, review the
+current entries before retrying. After a successful format, retry **Mount
+USB storage** to avoid formatting the volume again.
 
 For the JMicron USB-to-SATA bridge `152d:1561`, Mount and Format first
 configure the Raspberry Pi to use `usb-storage` instead of UAS. Onboardrr
@@ -151,13 +189,24 @@ to choose another directory directly under that user's home or `/mnt`. The CLI e
 --apply` to mount or `--usb-device VOLUME --format --confirm-device VOLUME
 --apply` to format.
 
-Commands stream their logs into **Results**. The overall bar counts selected
+Commands stream their logs into **Results**. Scroll up to read earlier
+messages while a command runs. Return to the bottom to follow new lines.
+Hover over the status to see the full command. The overall bar counts selected
 components processed by an automatic run. The current-step bar animates until
 the command reports that the step has finished. SSH, sudo, and Wi-Fi prompts
 open inside the interface. Results also show the first blocker and the last
 20 executions of the session. Use **Esc** to return to the form and **F6**
 to reopen results. **Maintenance** groups routine operations and
 **History** shows saved provisioning runs.
+
+If a command exits successfully but its report is missing, truncated, or too
+large to verify, the terminal shows **Action required**. Check the log and
+the host's current state before repeating an operation. After a failed USB
+or Compose inventory refresh, reload the list before choosing a target.
+Refreshing a host after its SSH endpoint or profile changes clears the
+password field and any USB or Compose selections. Reload the devices or
+files and review the wizard defaults before applying. If the Compose
+workspace changes, select the files again even if their names match.
 
 Use **F1** for command help, **F5** to refresh the inventory, and **F10**
 to exit. Open **Options** for extra arguments or **CLI** to run another
@@ -167,13 +216,33 @@ Leave the field blank for passwordless sudo. The CLI also supports
 `--ask-become-pass` for a masked prompt. To open a different inventory,
 pass `--database PATH` before `tui`.
 
+Use the step selector or wizard checklist to change the operation. The
+interface rejects conflicting step flags in **Options**.
+
 Open **Wizard** from the dashboard or **Auto** from the action screens to
 install or uninstall several components in one run. The wizard starts with
 the profile's component defaults, then presents the connection settings and
 the review. **Preview** checks the selection and opens the results.
 **Install selection** starts installation. **Uninstall selection**
 opens a removal confirmation. Return from the results to adjust the selection
-or settings. Installation resumes from the recorded checkpoint.
+or settings. Installation resumes from the recorded checkpoint. See
+[automatic installation and retirement](docs/integrations.md#run-installation-or-retirement-automatically)
+for the CLI equivalents and selection rules.
+
+For Linux servers and Raspberry Pis, the deployment options also include
+[replicated platform roles](docs/integrations.md#deploy-replicated-platform-services).
+Onboardrr generates and applies their host-local Compose projects. Select
+each host's roles independently, including quorum members and parked recovery
+services. A supported NAS can also act as a
+[failover quorum voter](docs/integrations.md#critical-service-failover-quorum).
+
+On an enrolled host, open **Maintenance → Check enrolled services and
+PostgreSQL 18** or run `onboardrr platform-sync HOST --public-key KEY`.
+The preview checks the deployed projects and their owners. Use
+[Zerobyte recovery](docs/zerobyte-restore.md) to verify and stage files
+separately. Starting a restored database requires an explicit confirmation.
+Use [selective retirement](docs/platform-retirement.md) for managed,
+stopped projects.
 
 The **SSH public key** picker lists files in `~/.ssh/`. Choose **Other file…**
 to enter a different path. Set
@@ -185,8 +254,10 @@ The device name identifies the record independently of its SSH endpoint.
 Omit the address in `add` or leave the address field blank in the terminal
 form to use `<name>.local`. Update an existing address with
 `onboardrr set-host lab-pi lab-pi.local` to keep the same device and run history.
-Conflicting names and SSH endpoints return an error. The inventory does not
-resolve DNS or contact a host.
+Device names are case-insensitive ASCII DNS labels. Conflicting names and SSH
+endpoints return an error. If an automatic workflow or a provisioning step
+holds the device lock, retry an address or profile change after it finishes.
+The inventory does not resolve DNS or contact a host.
 
 The CLI prints JSON and stores its database at
 `$XDG_STATE_HOME/onboardrr/inventory.sqlite3`, using
@@ -199,11 +270,13 @@ file.
 Install the SSH dependency in the controller environment with
 `python3 -m pip install -r requirements.txt`. Add the target's verified host
 key to an OpenSSH `known_hosts` file and load the operator identity in the local
-SSH agent. If the inventory hostname cannot resolve, Onboardrr tries its local
-OpenSSH `HostName` and checks the key against the inventory hostname and port.
-The same fallback supplies IP addresses to integrations such as Pangolin and
-Termix when they require an IP. A hostname with multiple matching addresses
-still requires an explicit address.
+SSH agent. If name resolution or the initial TCP connection fails, Onboardrr
+tries the local OpenSSH `HostName`. Without a distinct `HostName`, only
+`<device>.local` can fall back to the private LAN IPv4 address in
+`hosts/<device>/IP` when OpenBao is configured. SSH always verifies the
+inventory hostname and port. A host key or login failure stops the connection.
+Pangolin and Termix can also use the OpenSSH destination when DNS fails.
+A hostname with multiple matching addresses still requires an explicit address.
 Bootstrap the public key with the target's initial login and password.
 
 ```sh
@@ -256,33 +329,40 @@ second configures a persistent WPA2 Personal profile for the selected band
 from a wired SSH session. Choose `2G` or `5G` in **Maintenance** → **Enable
 Wi-Fi** in the TUI. The command preserves unrelated profiles and reports
 the Wi-Fi address after activation. Verify SSH to that address before unplugging
-Ethernet. The application leaves the registered endpoint unchanged.
-See [Wi-Fi deployment settings](docs/integrations.md#wifi-after-ethernet-bootstrap).
+Ethernet. The inventory keeps its SSH endpoint. With OpenBao configured,
+Onboardrr publishes the verified IPv4 address. It also refreshes affected
+Komodo stacks when that integration is configured.
+Use `onboardrr wifi lab-pi --sync --apply` to repeat the address and stack
+sync without reconfiguring Wi-Fi.
+See [Wi-Fi deployment settings](docs/integrations.md#wi-fi-after-ethernet-bootstrap).
 
 ### Central services and Linux preparation
 
-See [integration setup](docs/integrations.md) for OpenBao, the read-only
-Komodo and Pangolin commands, the Komodo registration preview, the Periphery
-configuration renderer, and the Ansible playbook for Docker and Goku mounts.
+See [OpenBao setup](docs/integrations.md#openbao-kv-v2) for credential
+requirements and [platform installation](docs/integrations.md#install-a-platform-stack)
+to deploy OpenBao Server, Authentik, Komodo Core, or Pangolin.
 Use [outbound Periphery recovery](docs/integrations.md#recover-an-outbound-periphery-agent)
 to restore an existing Komodo registration after reinstalling Linux.
 See [NAS](docs/integrations.md#prepare-a-qnap-nas) and
 [server](docs/integrations.md#prepare-a-linux-server) for their preparation commands.
-See [primary NAS selection](docs/integrations.md#choose-the-primary-storage-nas)
-to switch the Compose and Komodo storage endpoint.
+Compose files and Periphery data use local storage by default.
+[Primary NAS selection](docs/integrations.md#choose-the-primary-storage-nas)
+sets the endpoint for workflows that still use shared storage.
 
-The TUI actions **Deploy baseline stacks** and **Add to monitoring tools**
-preview changes before applying them. Baseline deployment
-selects compatible Docker Hub image tags using WUD labels. Monitoring uses
-Komodo variables to enroll hosts in Beszel, WUD, Prometheus, and Dozzle.
-See [baseline stacks](docs/integrations.md#deploy-the-baseline-komodo-stacks)
-and [monitoring setup](docs/integrations.md#enroll-devices-in-central-monitoring).
+The baseline deploys as a single Compose project on the host and uses WUD
+filters to select compatible image tags. Central monitoring enrollment covers
+Beszel, WUD, Prometheus, and Dozzle. Select **Glances agent and registration**
+in the automatic install or uninstall checklist to manage the Glances agent
+and its entry on the central hub.
+See [local baseline](docs/integrations.md#deploy-the-local-baseline),
+[Docker access](docs/docker-access.md), and
+[monitoring setup](docs/integrations.md#enroll-devices-in-central-monitoring).
 
 ### Update selected Compose files
 
 ```sh
 python3 -m onboardrr compose-update lab-pi --list-files --public-key ~/.ssh/id_ed25519.pub
-python3 -m onboardrr compose-update lab-pi --file compose.yaml --file media/docker-compose.yml \
+python3 -m onboardrr compose-update lab-pi --file compose.baseline.yml --file compose.media.yml \
   --public-key ~/.ssh/id_ed25519.pub --apply
 ```
 
@@ -290,13 +370,16 @@ The terminal's Maintenance menu lets you select multiple files from the
 host's default Compose directory. Its **Apply and deploy** button
 edits the files directly and redeploys the affected running services.
 Add `--deploy` to the CLI command for the same behavior.
-See [Compose maintenance](docs/integrations.md#update-existing-compose-projects).
+See [Compose maintenance](docs/integrations.md#update-existing-compose-projects)
+and [resuming an interrupted update](docs/compose-recovery.md).
 
 ### Run history
 
 The terminal shows operation progress alongside the result. To enable
 the same timestamped progress in the CLI, add `--verbose` before the
 subcommand. Progress goes to stderr and the JSON result goes to stdout.
+The terminal interface splits long log lines into blocks of up to 4,096
+characters for display. This leaves the JSON used for results intact.
 
 ```sh
 python3 -m onboardrr run open lab-pi
@@ -309,7 +392,8 @@ record or returns the existing unfinished run and its next step. These commands
 operate only on SQLite. Existing inventory databases migrate automatically.
 
 `python3 -m onboardrr verify lab-pi --public-key ~/.ssh/id_ed25519.pub` checks
-the mounts, local Docker and Compose, Periphery, Komodo stacks, and Pangolin.
+Docker, Compose, Periphery connectivity and storage, baseline services, and
+Pangolin. It also checks recorded Komodo stacks on older deployments.
 Add `--apply` to record successful verification or a failed checkpoint.
 Use the integration API environment or add `--ssh-target` for private Pangolin.
 Once Newt connects, enrollment reconciles the device's private `<device>.pang`
@@ -318,10 +402,10 @@ host route and its peer site assignments. See
 for preview and apply commands for existing sites.
 
 `python3 -m onboardrr retire lab-pi` previews recorded resources in retirement
-order. Add `--purge` to preview deletion of tracked Goku data directories.
-`retire lab-pi --apply` removes recorded monitoring entries and owned Komodo
-baseline stacks when eligible, preserving volumes. See [retirement and Goku purge](docs/integrations.md#retire-a-linux-device)
-for Pangolin site removal and the separate opt-in purge.
+order. Use the wizard or `auto-uninstall` to select local services and
+registrations for removal. Review [retirement and Goku purge](docs/integrations.md#retire-a-linux-device)
+and [Zerobyte archive retention](docs/integrations.md#disconnect-a-device)
+before selecting a purge.
 
 ## Verification
 
@@ -337,6 +421,3 @@ python3 -m pip install -e '.[test]'
 python3 -m coverage run -m unittest discover -s tests -q
 python3 -m coverage report -m
 ```
-
-See the [MVP architecture](docs/architecture.md) for the first target and
-integration milestones.

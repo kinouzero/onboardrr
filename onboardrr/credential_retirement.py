@@ -32,7 +32,7 @@ def retire_credentials(database, device, komodo, pangolin, bao, *, apply=False):
         ensure_stacks_detached(komodo, name, actions)
         server_ids = {item["reference"] for item in actions if item["kind"] == ResourceKind.KOMODO_SERVER}
         servers = komodo._request("/read", "ListServers", {"limit": 0})
-        if any(server["id"] in server_ids or server["name"] == name for server in servers):
+        if any(server["id"] in server_ids or server["name"].casefold() == name.casefold() for server in servers):
             raise ValueError("Remove the device's Komodo registration before removing its credentials.")
         if pangolin.site(name, optional=True) or any(
             pangolin.site_by_id(item["reference"]) for item in actions if item["kind"] == ResourceKind.PANGOLIN_SITE
@@ -46,8 +46,8 @@ def retire_credentials(database, device, komodo, pangolin, bao, *, apply=False):
         references = referenced_names(komodo, checked)
         variables = {item["name"]: item.get("value") for item in komodo._request("/read", "ListVariables")}
         for key, value in variables.items():
-            if key not in checked and isinstance(value, str):
-                references.update(field for field in checked if f"[[{field}]]" in value)
+            if isinstance(value, str):
+                references.update(field for field in checked if field != key and f"[[{field}]]" in value)
         for variable in sorted(names):
             if variable not in variables:
                 result["variables"][variable] = "absent"
@@ -57,7 +57,7 @@ def retire_credentials(database, device, komodo, pangolin, bao, *, apply=False):
                 result["variables"][variable] = "value-changed"
             else:
                 deleted = komodo._request("/write", "DeleteVariable", {"name": variable})
-                if deleted.get("name") != variable:
+                if not isinstance(deleted, dict) or deleted.get("name") != variable:
                     raise ValueError("Komodo did not confirm removal of the expected variable.")
                 result["variables"][variable] = "removed"
         if owned:

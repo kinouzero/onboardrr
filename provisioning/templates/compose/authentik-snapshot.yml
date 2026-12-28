@@ -1,0 +1,41 @@
+services:
+  authentik-snapshot:
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        apk add --no-cache age postgresql16-client python3 su-exec
+        exec su-exec 1000:1000 python3 -I -B /app/backup.py --schedule
+    cpus: 0.5
+    environment:
+      AUTHENTIK_SNAPSHOT_DB_HOST: authentik-postgres
+      AUTHENTIK_SNAPSHOT_DB_NAME: ${AUTHENTIK_PRIMARY_DATABASE:?Set the enrolled database name}
+      AUTHENTIK_SNAPSHOT_DB_NETWORK_ALIAS: authentik-postgres
+      AUTHENTIK_SNAPSHOT_DB_PORT: '5432'
+      AUTHENTIK_SNAPSHOT_OFFSET_SECONDS: '2400'
+    healthcheck:
+      interval: 1m
+      retries: 3
+      start_period: 10m
+      test: [CMD, su-exec, '1000:1000', python3, -I, -B, /app/backup.py, --check-freshness]
+      timeout: 5s
+    image: alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f
+    init: true
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 192m
+    networks:
+      default:
+        ipv4_address: ${AUTHENTIK_SNAPSHOT_IP:?Set the enrolled backup address}
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${HOME}/.config/docker/authentik/snapshot/backup.py:/app/backup.py:ro
+      - ${HOME}/.config/docker/authentik/snapshot/inputs:/run/authentik-snapshot:ro
+      - ${HOME}/.config/docker/authentik/snapshot/recovery:/recovery
+      - ${AUTHENTIK_PRIMARY_ASSETS:?Set the active asset root}/custom-templates:/assets/custom-templates:ro
+      - ${AUTHENTIK_PRIMARY_ASSETS:?Set the active asset root}/media:/assets/media:ro

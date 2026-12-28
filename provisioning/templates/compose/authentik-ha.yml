@@ -1,0 +1,367 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  authentik-etcd:
+    cap_drop:
+      - ALL
+    cpus: 0.5
+    environment:
+      ETCD_ADVERTISE_CLIENT_URLS: https://${AUTH_ORIGIN_IP}:12379
+      ETCD_AUTO_COMPACTION_MODE: periodic
+      ETCD_AUTO_COMPACTION_RETENTION: 1h
+      ETCD_CERT_FILE: /tls/node.crt
+      ETCD_CLIENT_CERT_AUTH: 'true'
+      ETCD_DATA_DIR: /data
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://${AUTH_ORIGIN_IP}:12380
+      ETCD_INITIAL_CLUSTER: ${AUTHENTIK_ETCD_MEMBERS:?Set the three named etcd voters}
+      ETCD_INITIAL_CLUSTER_STATE: ${AUTHENTIK_ETCD_STATE:-new}
+      ETCD_INITIAL_CLUSTER_TOKEN: ${AUTHENTIK_ETCD_TOKEN:-authentik-production}
+      ETCD_KEY_FILE: /tls/node.key
+      ETCD_LISTEN_CLIENT_URLS: https://0.0.0.0:2379
+      ETCD_LISTEN_PEER_URLS: https://0.0.0.0:2380
+      ETCD_LOG_LEVEL: warn
+      ETCD_NAME: ${HOSTNAME}
+      ETCD_PEER_CERT_ALLOWED_CN: ${AUTHENTIK_ETCD_PEER_NAMES:?Set the three etcd TLS peer names}
+      ETCD_PEER_CERT_FILE: /tls/node.crt
+      ETCD_PEER_CLIENT_CERT_AUTH: 'true'
+      ETCD_PEER_KEY_FILE: /tls/node.key
+      ETCD_PEER_TRUSTED_CA_FILE: /tls/ca.crt
+      ETCD_QUOTA_BACKEND_BYTES: '67108864'
+      ETCD_TRUSTED_CA_FILE: /tls/ca.crt
+    healthcheck:
+      interval: 10s
+      retries: 8
+      start_period: 15s
+      test: [CMD, /usr/local/bin/etcdctl, '--endpoints=https://127.0.0.1:2379', --cacert=/tls/ca.crt, --cert=/tls/node.crt, --key=/tls/node.key, endpoint, health]
+      timeout: 5s
+    image: gcr.io/etcd-development/etcd:v3.6.16@sha256:b29d816b546a1966fe7034a33b34e231fa98c47ce4d2883f70b0555020b22132
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-etcd
+      wud.watch: 'false'
+    mem_limit: 256m
+    memswap_limit: 256m
+    networks:
+      - default
+    ports:
+      - ${AUTH_ORIGIN_IP}:12379:2379
+      - ${AUTH_ORIGIN_IP}:12380:2380
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/etcd
+        target: /data
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/etcd
+        target: /tls
+        type: bind
+
+  authentik-openbao-agent:
+    cap_drop:
+      - ALL
+    command:
+      - agent
+      - -config=/etc/authentik/agent.hcl
+    extra_hosts:
+      - ${OPENBAO_HOSTNAME:?Set the OpenBao ingress name}=${HOMELAB_INGRESS_IP:?Set the OpenBao LAN VIP}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD-SHELL, test -s /rendered/application/secret-key && test -s /rendered/origin/origin.pem]
+      timeout: 5s
+    image: ghcr.io/openbao/openbao:2.7.2@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-openbao-agent
+      wud.watch: 'false'
+    mem_limit: 112m
+    memswap_limit: 112m
+    networks:
+      - default
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0700
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/config
+        target: /etc/authentik
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/role
+        target: /role
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/runtime
+        target: /rendered
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/../komodo-ingress/authentik/backend
+        target: /rendered-ingress
+        type: bind
+
+  authentik-origin-server: &authentik-origin
+    command:
+      - server
+    environment:
+      AUTHENTIK_DISABLE_UPDATE_CHECK: 'true'
+      AUTHENTIK_EMAIL__FROM: file:///run/authentik/smtp-email
+      AUTHENTIK_EMAIL__HOST: file:///run/authentik/smtp-host
+      AUTHENTIK_EMAIL__PASSWORD: file:///run/authentik/smtp-password
+      AUTHENTIK_EMAIL__PORT: file:///run/authentik/smtp-port
+      AUTHENTIK_EMAIL__USERNAME: file:///run/authentik/smtp-email
+      AUTHENTIK_EMAIL__USE_SSL: 'false'
+      AUTHENTIK_EMAIL__USE_TLS: 'true'
+      AUTHENTIK_ERROR_REPORTING__ENABLED: 'false'
+      AUTHENTIK_POSTGRESQL__HOST: sql-relay
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: file:///run/authentik/db-password
+      AUTHENTIK_POSTGRESQL__SSLMODE: verify-ca
+      AUTHENTIK_POSTGRESQL__SSLROOTCERT: /run/authentik/postgres-ca.pem
+      AUTHENTIK_POSTGRESQL__USER: authentik
+      AUTHENTIK_SECRET_KEY: file:///run/authentik/secret-key
+    healthcheck:
+      interval: 10s
+      retries: 15
+      start_period: 60s
+      test: [CMD, ak, healthcheck]
+      timeout: 5s
+    image: ghcr.io/goauthentik/server:2026.8.7@sha256:1675a017c46ba7f4f15333aeafeeb64538c581673bcbcd36af872cdf7de4e7f7
+    labels: &authentik-origin-labels
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-origin-server
+      wud.watch: 'false'
+    mem_limit: 820m
+    memswap_limit: 820m
+    networks:
+      - default
+    pull_policy: missing
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/application
+        target: /run/authentik
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/media
+        target: /media
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/custom-templates
+        target: /templates
+        type: bind
+
+  authentik-origin-worker:
+    <<: *authentik-origin
+    command:
+      - worker
+    labels:
+      <<: *authentik-origin-labels
+      wud.display.name: authentik-origin-worker
+
+  origin-tls:
+    cap_drop:
+      - ALL
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD, haproxy, -c, -q, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 5s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-origin-tls
+      wud.watch: 'false'
+    mem_limit: 64m
+    memswap_limit: 64m
+    networks:
+      - default
+    ports:
+      - ${AUTH_ORIGIN_IP}:18443:8443
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/config/haproxy.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/origin
+        target: /run/origin
+        type: bind
+
+  patroni:
+    cap_drop:
+      - ALL
+    command:
+      - /run/database/patroni.yaml
+    cpus: 1.5
+    devices:
+      - /dev/watchdog0:/dev/watchdog0:rw
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |-
+        python3 - "$$1" <<'PY'
+        import sys
+        import yaml
+
+        try:
+            with open(sys.argv[1]) as source:
+                config = yaml.safe_load(source)
+        except (OSError, yaml.YAMLError):
+            sys.exit("Patroni could not read its rendered configuration.")
+        watchdog = config.get("watchdog", {}) if isinstance(config, dict) else {}
+        if not isinstance(watchdog, dict) or watchdog.get("mode") != "required" or watchdog.get("device") != "/dev/watchdog0":
+            sys.exit("Patroni requires watchdog.mode=required and watchdog.device=/dev/watchdog0.")
+        PY
+        exec /usr/bin/patroni "$$@"
+      - patroni-watchdog
+    healthcheck:
+      interval: 10s
+      retries: 12
+      start_period: 20s
+      test: [CMD, pg_isready, -h, 127.0.0.1, -p, '5432']
+      timeout: 4s
+    image: docker.io/timescale/timescaledb-ha:pg16.16-ts2.32.1-oss@sha256:86b30b84d2af1ab4be186f2c21afadf84139e168b70bb017ae232e1e1baf97e4
+    init: true
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-patroni
+      wud.watch: 'false'
+    mem_limit: 640m
+    memswap_limit: 640m
+    networks:
+      - default
+    ports:
+      - ${AUTH_ORIGIN_IP}:15432:5432
+      - ${AUTH_ORIGIN_IP}:18008:8008
+    pull_policy: missing
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/database
+        target: /run/database
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/postgres-trust
+        target: /run/postgres-trust
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/pgdata
+        target: /var/lib/postgresql/data
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTHENTIK_WAL_CODE:?Set reviewed WAL scripts}
+        target: /wal-tools
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTHENTIK_WAL_INPUTS:?Set WAL archive inputs}
+        target: /wal-inputs
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTHENTIK_WAL_ROOT:?Set marked local archive}
+        target: /wal-archive
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTHENTIK_WAL_AGE:?Set a local official age binary for encrypted WAL archiving}
+        target: /usr/local/bin/age
+        type: bind
+
+  sql-relay:
+    cap_drop:
+      - ALL
+    healthcheck:
+      interval: 15s
+      retries: 3
+      test: [CMD, haproxy, -c, -q, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 5s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-sql-relay
+      wud.watch: 'false'
+    mem_limit: 64m
+    memswap_limit: 64m
+    networks:
+      - default
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/config/sql-relay.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/postgres-trust
+        target: /run/database
+        type: bind

@@ -7,7 +7,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from onboardrr.remote import compose_update
-from onboardrr.stack_update import manage_compose_files, plan_compose_file, update_stack, wud_versions
+from onboardrr.stack_update import (
+    manage_compose_files,
+    plan_compose_file,
+    update_stack,
+    wud_versions,
+)
 
 
 def observation(identifier, current, offered):
@@ -137,7 +142,9 @@ class WudVersionsTest(unittest.TestCase):
             item["image"].update({"name": name, "registry": {"url": "https://ghcr.io/v2"},
                                   "os": "linux", "architecture": "amd64"})
             offered.append(item)
-        updated, report = plan_compose_file(original, "x86_64", "zero", offered[1:])
+        targets = {}
+        updated, report = plan_compose_file(original, "x86_64", "zero", offered[1:], deployment_images=targets)
+        self.assertEqual(targets, KOMODO_PAIR)
         self.assertEqual(updated, original)
         self.assertIn("matching", report["skipped"]["komodo-ferretdb"])
         updated, report = plan_compose_file(original, "x86_64", "zero", offered)
@@ -246,9 +253,11 @@ class ComposeUpdateTest(unittest.TestCase):
             if stage == "project discovery":
                 return "web-id\nsidecar-id\n"
             if stage == "container inspection":
+                # Only the all-projects query requests the project label.
+                project = [] if command[2] == compose_update.INSPECT_FORMAT else ["lab-project"]
                 return "\n".join(json.dumps(row) for row in [
-                    ["web-id", running["web"], "web", str(base), files, str(self.environment), "lab-project"],
-                    ["sidecar-id", "sidecar:1", "sidecar", str(base), files, str(self.environment), "lab-project"],
+                    ["web-id", running["web"], "web", str(base), files, str(self.environment), *project],
+                    ["sidecar-id", "sidecar:1", "sidecar", str(base), files, str(self.environment), *project],
                 ])
             if stage == "Compose validation":
                 return json.dumps({"services": {"web": {"image": target.read_text().split()[-1]}}})
@@ -265,6 +274,7 @@ class ComposeUpdateTest(unittest.TestCase):
                 snapshot = compose_update.compose_files({**request, "action": "read-files"})
                 return compose_update.compose_files({
                     **request, "action": "write-files", "changes": changes,
+                    "recovery_id": snapshot.get("recovery", {}).get("id"),
                     "expected": {target.name: snapshot["files"][target.name]["digest"]},
                     "deployment": {"images": {target.name: {"web": "repo:1.3"}}, "updated": edited,
                                    "wud_tags": [["web-id", "1.2", "1.3"]]},
@@ -281,7 +291,8 @@ class ComposeUpdateTest(unittest.TestCase):
             self.assertEqual(result["deployments"], [
                 {"project": "lab-project", "services": ["web"], "status": "deployed"},
             ])
-            command = self.calls[-1][0]
+            command, = [command for command, stage, _ in self.calls
+                        if stage == "Compose deployment and health verification"]
             self.assertIn("lab-project", command)
             self.assertIn(str(self.environment), command)
             self.assertIn(str(companion), command)
@@ -547,9 +558,9 @@ class ComposeUpdateTest(unittest.TestCase):
         with patch.object(compose_update, "AGENT_STATE", self.directory), patch.object(compose_update, "docker") as docker:
             self.assertEqual(compose_update.dcu_command([], self.directory), ["compose", "up", "--detach"])
             (self.directory / "compose-agent-projects.json").touch()
-            with patch.object(compose_update, "agent_environment", side_effect=ValueError("agent file missing")):
-                with self.assertRaisesRegex(ValueError, "agent file missing"):
-                    compose_update.dcu_command(["-p", "lab"], self.directory)
+            with (patch.object(compose_update, "agent_environment", side_effect=ValueError("agent file missing")),
+                  self.assertRaisesRegex(ValueError, "agent file missing")):
+                compose_update.dcu_command(["-p", "lab"], self.directory)
             docker.assert_not_called()
 
     def test_dcu_named_komodo_selects_the_file_and_layers_managed_environments(self):
@@ -620,9 +631,9 @@ class ComposeUpdateTest(unittest.TestCase):
             patch.object(compose_update, "AGENT_STATE", self.directory),
             patch.object(compose_update, "agent_environment", return_value=["/var/lib/onboardrr/compose-secrets/lab.env"]),
             patch.object(compose_update, "docker", side_effect=['{"name": "lab"}', '{"name": "other"}']),
+            self.assertRaisesRegex(ValueError, "project name"),
         ):
-            with self.assertRaisesRegex(ValueError, "project name"):
-                compose_update.dcu_command([], self.directory)
+            compose_update.dcu_command([], self.directory)
 
     def test_refuses_missing_or_changed_project_before_apply(self):
         with patch.object(compose_update, "docker", side_effect=self.docker):
@@ -637,9 +648,9 @@ class ComposeUpdateTest(unittest.TestCase):
 
     def test_refuses_to_create_a_new_project(self):
         self.container = ""
-        with patch.object(compose_update, "docker", side_effect=self.docker):
-            with self.assertRaisesRegex(ValueError, "no existing containers"):
-                compose_update.update({"project": "lab", "apply": True})
+        with (patch.object(compose_update, "docker", side_effect=self.docker),
+              self.assertRaisesRegex(ValueError, "no existing containers")):
+            compose_update.update({"project": "lab", "apply": True})
         self.assertEqual(len(self.calls), 1)
 
     def test_project_without_an_explicit_env_file_can_be_updated(self):

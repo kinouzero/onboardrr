@@ -8,11 +8,10 @@ compose=docker-compose.komodo.yml
 template=template.env
 
 case "$action" in
-    reference)
-        path="$root/naruto/$compose"
-        [ ! -L "$root/naruto" ] && [ ! -L "$path" ] && [ -f "$path" ] &&
-            [ "$(wc -c < "$path")" -le 1048576 ] || exit 1
-        exec cat "$path"
+    verify-data|verify-local-data)
+        data="/share/docker/komodo/data/$name"
+        [ -d "$data" ] && [ ! -L "$data" ] || exit 11
+        exit 0
         ;;
     verify|verify-local|stage) ;;
     *) exit 1 ;;

@@ -2,9 +2,11 @@
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
+import socket
 import ssl
 import sys
 import tempfile
@@ -13,15 +15,45 @@ from pathlib import Path
 from time import monotonic, sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import (
+    HTTPRedirectHandler,
+    HTTPSHandler,
+    ProxyHandler,
+    Request,
+    build_opener,
+)
 
 from .http_json import MAX_RESPONSE
 from .secrets import token_file
+from .validation import require_type
 
 
 class NoRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
+
+
+class RouterHTTPSHandler(HTTPSHandler):
+    """Keep the original TLS name and Host header when dialing a LAN address."""
+
+    def __init__(self, context, address):
+        super().__init__(context=context)
+        ip = ipaddress.IPv4Address(address)
+        if not any(ip in ipaddress.IPv4Network(block) for block in
+                   ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+            raise ValueError("Use a private IPv4 address for the router LAN connection.")
+        self.address = str(ip)
+
+    def connection(self, host, **options):
+        connection = http.client.HTTPSConnection(host, context=self._context, **options)
+        connection._create_connection = self.dial
+        return connection
+
+    def dial(self, destination, *args, **kwargs):
+        return socket.create_connection((self.address, destination[1]), *args, **kwargs)
+
+    def https_open(self, request):
+        return self.do_open(self.connection, request)
 
 
 class Freebox:
@@ -37,7 +69,9 @@ class Freebox:
         tls = ssl.create_default_context(cafile=Path(__file__).with_name("freebox-ca.pem"))
         # Freebox's vendor CA predates OpenSSL's strict extension checks.
         tls.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        self.opener = build_opener(ProxyHandler({}), NoRedirect(), HTTPSHandler(context=tls))
+        address = os.environ.get("ONBOARDRR_ROUTER_LAN_IP")
+        handler = RouterHTTPSHandler(tls, address) if address is not None else HTTPSHandler(context=tls)
+        self.opener = build_opener(ProxyHandler({}), NoRedirect(), handler)
         identity = self.request("/api_version")
         uid = identity.get("uid")
         if not isinstance(uid, str) or not uid:
@@ -45,7 +79,7 @@ class Freebox:
         key = hashlib.sha256(f"{self.origin.casefold()}\0{uid}".encode()).hexdigest()
         self.credential = state / f"freebox-{key}.token"
 
-    def request(self, path, method="GET", *, payload=None, session=None):
+    def request(self, path, method="GET", *, payload=None, session=None, result_type=dict):
         headers = {"Content-Type": "application/json"}
         if session:
             headers["X-Fbx-App-Auth"] = session
@@ -54,29 +88,30 @@ class Freebox:
         try:
             try:
                 response = self.opener.open(req, timeout=10)
+                status = getattr(response, "status", None)
             except HTTPError as error:
                 response = error
+                status = error.code
             with response:
                 body = response.read(MAX_RESPONSE + 1)
             if len(body) > MAX_RESPONSE:
                 raise ValueError
             data = json.loads(body)
-        except (OSError, URLError, UnicodeError, ValueError):
+        except (OSError, URLError, http.client.HTTPException, UnicodeError, ValueError):
             raise ValueError("Freebox OS did not return a usable response over verified HTTPS.") from None
-        if not isinstance(data, dict):
+        if not isinstance(data, dict) or type(status) is not int:
             raise ValueError("Freebox OS returned an invalid response.")
-        if path == "/api_version":
-            return data
         if data.get("error_code") == "insufficient_rights":
             raise ValueError("Enable the settings permission for Onboardrr in Freebox OS.")
-        if data.get("error_code") in {"auth_required", "invalid_token", "invalid_app"}:
+        if data.get("error_code") in ("auth_required", "invalid_token", "invalid_app"):
             raise ValueError("Freebox OS rejected the session. Pair Onboardrr with the router again.")
+        if not 200 <= status < 300:
+            raise ValueError(f"Freebox OS refused {method} {path} (HTTP {status}).")
+        if path == "/api_version":
+            return data
         if data.get("success") is not True:
             raise ValueError(f"Freebox OS refused {method} {path}.")
-        result = data.get("result", {})
-        if not isinstance(result, dict):
-            raise ValueError("Freebox OS returned an invalid result.")
-        return result
+        return require_type(data.get("result", {}), result_type, "Freebox OS returned an invalid result.")
 
     def pair(self):
         authorization = self.request("/api/latest/login/authorize/", "POST", payload={

@@ -1,19 +1,10 @@
-"""Resolve Kuma's Docker connection for generated Compose manifests."""
+"""Resolve the host IPv4 address and Docker API port for Compose."""
 
-import json
 import os
 
-from . import ssh
 from .http_json import HttpStatusError
 from .pangolin_network import destination_ipv4
 from .secrets import configured_openbao
-
-
-def kuma_on_host(client, *, entware=False):
-    try:
-        return json.loads(ssh.script(client, "kuma.py", None, entware=entware))["local"]
-    except (KeyError, ValueError) as error:
-        raise ValueError("Could not inspect the target Docker engine for Uptime Kuma.") from error
 
 
 def kuma_tcp_values(device):

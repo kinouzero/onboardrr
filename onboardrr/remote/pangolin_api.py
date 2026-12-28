@@ -6,7 +6,6 @@ import subprocess
 import sys
 from ipaddress import IPv4Address
 
-
 request = json.load(sys.stdin)
 networks = json.loads(subprocess.check_output([
     "docker", "inspect", "--format", "{{json .NetworkSettings.Networks}}", "pangolin",

@@ -1,0 +1,122 @@
+name: authentik
+
+x-macros:
+  authentik: &authentik
+    environment:
+      AUTHENTIK_EMAIL__FROM: ${EMAIL}
+      AUTHENTIK_EMAIL__HOST: smtp.gmail.com
+      AUTHENTIK_EMAIL__PASSWORD: ${SMTP_PASSWORD}
+      AUTHENTIK_EMAIL__PORT: 587
+      AUTHENTIK_EMAIL__USERNAME: ${EMAIL}
+      AUTHENTIK_EMAIL__USE_SSL: false
+      AUTHENTIK_EMAIL__USE_TLS: true
+      AUTHENTIK_POSTGRESQL__HOST: authentik-postgres
+      AUTHENTIK_POSTGRESQL__NAME: authentik
+      AUTHENTIK_POSTGRESQL__PASSWORD: ${POSTGRES_PASSWORD}
+      AUTHENTIK_POSTGRESQL__USER: ${USER}
+      AUTHENTIK_SECRET_KEY: ${AUTHENTIK_SECRET_KEY}
+    image: ghcr.io/goauthentik/server
+
+networks:
+  default:
+    name: ${HOSTNAME}
+    external: true
+
+services:
+  authentik-postgres:
+    container_name: authentik-postgres
+    environment:
+      POSTGRES_DB: authentik
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${USER}
+      TZ: ${TZ}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: ['CMD', 'pg_isready', '-d', 'authentik', '-U', '${USER}']
+      timeout: 10s
+    image: postgres:18.7-bookworm
+    labels:
+      docker.stack: authentik
+      homepage.group: Databases
+      homepage.href: ${URL_DB}
+      homepage.icon: sh-postgresql
+      homepage.name: authentik-postgres
+      komodo.skip: ''
+      kuma.__db: '"postgres", "postgresql://${USER}:${POSTGRES_PASSWORD}@authentik-postgres:${POSTGRES_PORT}/authentik"'
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-postgresql
+      wud.display.name: authentik-postgres
+      wud.tag.include: '^18\.\d+-bookworm$$'
+      wud.watch.digest: true
+    networks:
+      - default
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/authentik/db:/var/lib/postgresql
+      - /etc/localtime:/etc/localtime:ro
+
+  authentik-server:
+    <<: *authentik
+    command: server
+    container_name: authentik-server
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+      authentik-worker:
+        condition: service_healthy
+    labels:
+      docker.stack: authentik
+      homepage.group: Monitor
+      homepage.href: ${URL_AUTH}
+      homepage.icon: sh-authentik
+      homepage.name: authentik
+      homepage.widget.key: ${AUTHENTIK_API_KEY}
+      homepage.widget.type: authentik
+      homepage.widget.url: http://authentik-server:9000
+      homepage.widget.version: 2
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      kuma.__web: '"${URL_AUTH}"'
+      wud.display.icon: sh-authentik
+      wud.display.name: authentik-server
+      wud.link.template: https://github.com/goauthentik/authentik/releases
+      wud.tag.include: '^20\d+\.\d+\.\d+$$'
+    networks:
+      - default
+    ports:
+      - ${AUTHENTIK_PORT}:${AUTHENTIK_PORT}
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/authentik/media:/media
+      - ${HOME}/.config/docker/authentik/custom-templates:/templates
+      - /etc/localtime:/etc/localtime:ro
+
+  authentik-worker:
+    <<: *authentik
+    command: worker
+    container_name: authentik-worker
+    depends_on:
+      authentik-postgres:
+        condition: service_healthy
+    labels:
+      docker.stack: authentik
+      homepage.group: Docker ${HOSTNAME}
+      homepage.href: ${URL_AUTH}
+      homepage.icon: sh-authentik
+      homepage.name: authentik-worker
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-authentik
+      wud.display.name: authentik-worker
+      wud.link.template: https://github.com/goauthentik/authentik/releases
+      wud.tag.include: '^20\d+\.\d+\.\d+$$'
+    networks:
+      - default
+    restart: always
+    user: root
+    volumes:
+      - ${HOME}/.config/docker/authentik/media:/media
+      - ${HOME}/.config/docker/authentik/custom-templates:/templates
+      - /etc/localtime:/etc/localtime:ro

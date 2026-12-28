@@ -1,13 +1,24 @@
 """Interactive Onboardrr design preview using session-only demo data."""
 
 from dataclasses import dataclass
+from typing import ClassVar
 
 from textual import on
 from textual.app import App, ComposeResult
-from textual.binding import Binding
+from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Footer, Input, Label, ListItem, ListView, Select, SelectionList, Static
+from textual.widgets import (
+    Button,
+    Footer,
+    Input,
+    Label,
+    ListItem,
+    ListView,
+    Select,
+    SelectionList,
+    Static,
+)
 
 
 @dataclass
@@ -46,7 +57,7 @@ ACTIONS = {
 
 
 class Palette(ModalScreen[str | None]):
-    BINDINGS = [Binding("escape", "dismiss(None)", "Close")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "dismiss(None)", "Close")]
 
     def compose(self) -> ComposeResult:
         with Vertical(id="dialog"):
@@ -87,7 +98,7 @@ class Palette(ModalScreen[str | None]):
 class TerminalPreview(App):
     TITLE = "Onboardrr"
     ENABLE_COMMAND_PALETTE = False
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+p", "palette", "Commands"),
         Binding("escape", "back", "Back"),
         Binding("ctrl+q", "quit", "Quit"),

@@ -1,0 +1,108 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  komodo-recovery-export:
+    cap_add:
+      - DAC_OVERRIDE
+    cap_drop:
+      - ALL
+    command:
+      - /bin/sh
+      - -ec
+      - |-
+        test "$$KOMODO_RECOVERY_INTERVAL_SECONDS" -ge 60
+        while :; do
+          if python3 /usr/local/libexec/komodo-recovery.py publish /run/komodo-recovery/export.json; then
+            date +%s > /work/.publication-ok
+            rm -f /work/.publication-failed
+          else
+            date +%s > /work/.publication-failed
+          fi
+          sleep "$$KOMODO_RECOVERY_INTERVAL_SECONDS"
+        done
+    cpus: 0.75
+    environment:
+      KOMODO_RECOVERY_INTERVAL_SECONDS: ${KOMODO_RECOVERY_INTERVAL_SECONDS:-86400}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD-SHELL, test -r /run/komodo-recovery/export.json && test -x /usr/local/bin/age && test -x /usr/local/bin/mongodump && test ! -e /work/.publication-failed]
+      timeout: 5s
+    image: python:3.13-trixie@sha256:80f8a540be36b8fb1251fea043e42ce01539c45232e5d7b032d79f9b0dcb3efc
+    init: true
+    labels:
+      docker.stack: komodo
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 512m
+    networks:
+      - default
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:mode=0700
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_RECOVERY_SOURCE_DIR:?Set the reviewed Komodo recovery source directory}/komodo-recovery.py
+        target: /usr/local/libexec/komodo-recovery.py
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_RECOVERY_CONFIG_DIR:?Set the OpenBao-rendered export inputs}
+        target: /run/komodo-recovery
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_CORE_CONFIG_DIR:?Set the current Core configuration directory}
+        target: /inputs/core-config
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_CORE_COMPOSE_DIR:?Set the local Core Compose directory}
+        target: /inputs/core-compose
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_CORE_ENV_DIR:?Set the rendered Compose cache directory}
+        target: /inputs/core-env
+        type: bind
+      - read_only: true
+        source: komodo_keys_for_recovery
+        target: /inputs/core-keys
+        type: volume
+        volume:
+          nocopy: true
+      - bind:
+          create_host_path: false
+        source: ${KOMODO_RECOVERY_WORK_DIR:?Set the export staging directory}
+        target: /work
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_RECOVERY_AGE:?Set the local official age binary}
+        target: /usr/local/bin/age
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_RECOVERY_MONGODUMP:?Set the local official MongoDB Database Tools binary}
+        target: /usr/local/bin/mongodump
+        type: bind
+
+volumes:
+  komodo_keys_for_recovery:
+    external: true
+    name: ${KOMODO_CORE_KEYS_VOLUME:?Set the existing Core key volume}

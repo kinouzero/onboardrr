@@ -1,0 +1,356 @@
+name: baseline
+
+configs:
+  glances-agent:
+    content: |
+      [global]
+      check_update=False
+
+      [outputs]
+      webui_allowed_hosts=${HOST_IP}
+
+      [fs]
+      show=/rootfs(/.*)?
+
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  beszel-agent:
+    container_name: beszel-agent
+    depends_on:
+      beszel-proxy:
+        condition: service_healthy
+    environment:
+      DOCKER_HOST: unix:///run/beszel/docker.sock
+      HUB_URL: ${BESZEL_HUB_URL:-}
+      KEY: ${BESZEL_AGENT_KEY}
+      LISTEN: ${BESZEL_AGENT_PORT}
+      TOKEN: ${BESZEL_AGENT_TOKEN:-}
+    group_add:
+      - '65534'
+    image: henrygd/beszel-agent
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-beszel
+      homepage.name: beszel-agent
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-beszel
+      wud.display.name: beszel-agent
+      wud.link.template: https://github.com/henrygd/beszel/releases
+      wud.tag.include: '^\d+\.\d+\.\d+$$'
+    network_mode: host
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${HOME}/.config/docker/beszel/agent:/var/lib/beszel-agent
+      - beszel_socket:/run/beszel:ro
+
+  beszel-proxy:
+    cap_drop:
+      - ALL
+    command: [python, -I, -B, -c, '${ONBOARDRR_DOCKER_PROXY_CODE}']
+    container_name: beszel-proxy
+    environment:
+      BESZEL_DOCKER_PROXY: '1'
+    group_add:
+      - '${DOCKER_SOCKET_GID:?Set the numeric group of the Docker socket}'
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 5s
+      test: [CMD, python, -I, -B, -c, "import http.client,socket,sys; s=socket.socket(socket.AF_UNIX); s.settimeout(4); s.connect('/run/beszel/docker.sock'); s.sendall(b'GET /version HTTP/1.0\\r\\n\\r\\n'); r=http.client.HTTPResponse(s); r.begin(); sys.exit(r.status != 200)"]
+      timeout: 5s
+    image: &monitor-image python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-docker
+      homepage.name: beszel-proxy
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-docker
+      wud.display.name: beszel-proxy
+      wud.link.template: https://hub.docker.com/_/python/tags
+      wud.watch: 'true'
+    network_mode: none
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: '65534:65534'
+    volumes:
+      - &docker-socket
+        type: bind
+        source: /var/run/docker.sock
+        target: /var/run/docker.sock
+        read_only: true
+        bind:
+          create_host_path: false
+      - beszel_socket:/run/beszel
+
+  docker-api:
+    cap_drop:
+      - ALL
+    command: [python, -I, -B, -c, '${ONBOARDRR_DOCKER_PROXY_CODE}']
+    container_name: docker-api
+    environment:
+      AUTOKUMA_DOCKER_CLIENT_IPS: ${AUTOKUMA_DOCKER_CLIENT_IPS:?Set the LAN address of the AutoKuma clients}
+      GLANCES_DOCKER_CLIENT_IP: ${HOST_IP:?Set the LAN address of the host}
+      KUMA_DOCKER_ALLOWED_IPS: ${KUMA_DOCKER_ALLOWED_IPS:?Set the LAN addresses of the Kuma clients}
+    group_add:
+      - '${DOCKER_SOCKET_GID:?Set the numeric group of the Docker socket}'
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD, python, -c, "from urllib.request import urlopen; urlopen('http://127.0.0.1:2380/containers/json?limit=1', timeout=4).close()"]
+      timeout: 5s
+    image: *monitor-image
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-docker
+      homepage.name: docker-api
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-docker
+      wud.display.name: docker-api
+      wud.link.template: https://hub.docker.com/_/python/tags
+      wud.watch: 'true'
+    ports:
+      - '${HOST_IP:?Set the LAN address of the host}:${DOCKER_API_PORT:?Set the shared Docker API port}:2380'
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: '65534:65534'
+    volumes:
+      - *docker-socket
+
+  glances-agent:
+    configs:
+      - source: glances-agent
+        target: /etc/glances/agent.conf
+    container_name: glances-agent
+    environment:
+      DOCKER_HOST: tcp://${HOST_IP}:${DOCKER_API_PORT}
+      GLANCES_OPT: -w --disable-autodiscover -B ${HOST_IP} -p ${GLANCES_PORT} -C /etc/glances/agent.conf
+      TZ: ${TZ:-Europe/Paris}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD-SHELL, "wget -q -O /dev/null http://${HOST_IP}:${GLANCES_PORT}/api/4/status || exit 1"]
+      timeout: 10s
+    image: nicolargo/glances
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-glances
+      homepage.name: glances-agent
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-glances
+      wud.display.name: glances-agent
+      wud.link.template: https://github.com/nicolargo/glances/releases
+      wud.tag.include: '^\d+\.\d+\.\d+$$'
+    network_mode: host
+    pid: host
+    restart: always
+    volumes:
+      - /:/rootfs:ro
+      - /etc/os-release:/etc/os-release:ro
+
+  komodo-agent:
+    cap_drop:
+      - NET_RAW
+    container_name: komodo-agent
+    environment:
+      PERIPHERY_CONNECT_AS: ${HOSTNAME}
+      PERIPHERY_CORE_ADDRESS: ${URL_KOMODO}
+      PERIPHERY_CORE_PUBLIC_KEYS: ${PERIPHERY_CORE_PUBLIC_KEYS}
+      PERIPHERY_PRIVATE_KEY: file:/config/keys/periphery.key
+      PERIPHERY_ROOT_DIRECTORY: ${KOMODO_PERIPHERY_ROOT_DIRECTORY}
+      PERIPHERY_SERVER_ENABLED: 'false'
+    image: ghcr.io/moghtech/komodo-periphery:${KOMODO_VERSION}
+    init: true
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.href: ${URL_KOMODO}
+      homepage.icon: sh-komodo
+      homepage.name: komodo-agent
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-komodo
+      wud.display.name: komodo-agent
+      wud.link.template: https://github.com/moghtech/komodo/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ${PERIPHERY_KEYS_DIR}:/config/keys:ro
+      - type: volume
+        source: periphery_data
+        target: ${KOMODO_PERIPHERY_ROOT_DIRECTORY}
+        volume:
+          nocopy: true
+      - *docker-socket
+      - /etc/localtime:/etc/localtime:ro
+
+  newt:
+    container_name: newt
+    environment:
+      NEWT_ID: ${NEWT_ID}
+      NEWT_SECRET: ${NEWT_SECRET}
+      PANGOLIN_ENDPOINT: ${PANGOLIN_ENDPOINT}
+    image: fosrl/newt
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.href: ${PANGOLIN_ENDPOINT}
+      homepage.icon: sh-pangolin
+      homepage.name: newt
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-pangolin
+      wud.display.name: newt
+      wud.link.template: https://github.com/fosrl/newt/releases
+      wud.tag.include: '^\d+\.\d+\.\d+$$'
+    restart: always
+
+  node-exporter:
+    command: ['--path.rootfs=/host', '--web.listen-address=:${NODE_EXPORTER_INTERNAL_PORT:-9100}']
+    container_name: node-exporter
+    image: prom/node-exporter
+    labels:
+      docker.stack: baseline
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-prometheus
+      homepage.name: node-exporter
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-prometheus
+      wud.display.name: node-exporter
+      wud.link.template: https://github.com/prometheus/node_exporter/releases
+      wud.tag.include: '^v\d+\.\d+\.\d+$$'
+    pid: host
+    ports:
+      - ${HOST_IP}:${NODE_EXPORTER_PORT}:${NODE_EXPORTER_INTERNAL_PORT:-9100}
+    restart: always
+    volumes:
+      - /:/host:ro,rslave
+
+  openbao-agent-compose:
+    command:
+      - agent
+      - -config=/agent/agent.hcl
+    container_name: openbao-agent-compose
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 45s
+      test: [CMD-SHELL, "files=$$(awk -F '\"' '/^[[:space:]]*\"destination\"[[:space:]]*:/ { print $4 } /^[[:space:]]*destination[[:space:]]*=/ { print $2 }' /agent/agent.hcl) && test -n \"$$files\" && for file in $$files; do case \"$$file\" in /cache/*.env|/rendered/core.config.toml) ;; *) exit 1;; esac; test -s \"$$file\" && test -r \"$$file\" || exit 1; done"]
+      timeout: 5s
+    image: ghcr.io/openbao/openbao
+    labels:
+      docker.stack: baseline
+      homepage.href: ${URL_BAO}
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-openbao
+      homepage.name: openbao-agent-compose
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-openbao
+      wud.display.name: openbao-agent-compose
+      wud.link.template: https://github.com/openbao/openbao/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    restart: always
+    user: ${PUID}:${PGID}
+    volumes:
+      - type: bind
+        source: ${OPENBAO_AGENT_DIR}/agent
+        target: /agent
+        read_only: true
+      - type: bind
+        source: ${OPENBAO_AGENT_DIR}/cache
+        target: /cache
+
+  openbao-agent-komodo:
+    cap_drop:
+      - ALL
+    container_name: openbao-agent-komodo
+    entrypoint:
+      - /usr/bin/bao
+      - agent
+      - -config=/agent/agent.hcl
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 45s
+      test: [CMD-SHELL, "files=$$(awk -F '\"' '/^[[:space:]]*\"destination\"[[:space:]]*:/ { print $4 } /^[[:space:]]*destination[[:space:]]*=/ { print $2 }' /agent/agent.hcl) && test -n \"$$files\" && for file in $$files; do case \"$$file\" in /cache/*.env|/rendered/core.config.toml) ;; *) exit 1;; esac; test -s \"$$file\" && test -r \"$$file\" || exit 1; done"]
+      timeout: 5s
+    image: ghcr.io/openbao/openbao
+    labels:
+      docker.stack: baseline
+      homepage.href: ${URL_BAO}
+      homepage.group: Docker ${HOSTNAME}
+      homepage.icon: sh-openbao
+      homepage.name: openbao-agent-komodo
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-openbao
+      wud.display.name: openbao-agent-komodo
+      wud.link.template: https://github.com/openbao/openbao/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: ${PUID}:${PGID}
+    volumes:
+      - type: bind
+        source: ${OPENBAO_AGENT_DIR}/agent
+        target: /agent
+        read_only: true
+      - type: bind
+        source: ${OPENBAO_AGENT_DIR}/rendered
+        target: /rendered
+
+
+x-onboardrr-core-periphery:
+  environment:
+    PERIPHERY_PASSKEYS: ${KOMODO_PASSKEY}
+    PERIPHERY_PORT: ${KOMODO_PORT_AGENT}
+    PERIPHERY_ROOT_DIRECTORY: ${KOMODO_PERIPHERY_ROOT_DIRECTORY}
+  healthcheck:
+    interval: 30s
+    retries: 3
+    start_period: 10s
+    test: [CMD-SHELL, "bash -c '</dev/tcp/127.0.0.1/${KOMODO_PORT_AGENT}'"]
+    timeout: 10s
+  volumes:
+    - type: volume
+      source: periphery_data
+      target: ${KOMODO_PERIPHERY_ROOT_DIRECTORY}
+      volume:
+        nocopy: true
+    - *docker-socket
+    - /etc/localtime:/etc/localtime:ro
+
+volumes:
+  beszel_socket:
+    driver: local
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=65534,gid=65534,mode=0750,size=1m,nosuid,nodev,noexec
+
+  periphery_data:
+    driver: local
+    name: ${HOSTNAME}_periphery_data

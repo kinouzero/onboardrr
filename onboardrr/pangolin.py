@@ -4,17 +4,22 @@ import json
 import re
 import shlex
 import subprocess
-from hmac import compare_digest
 from hashlib import sha256
+from hmac import compare_digest
 from pathlib import Path
 
 from .http_json import HttpStatusError, JsonService
 from .inventory import HOST_LABEL, normalize_host
-from .pangolin_network import configure_private_network, detach_private_host_routes, list_records, note_remaining_private_hosts
+from .pangolin_network import (
+    configure_private_network,
+    detach_private_host_routes,
+    list_records,
+    note_remaining_private_hosts,
+)
 from .runs import Ownership, Resource, ResourceKind
 from .runtime import system_environment
 from .storage import device_lock
-
+from .validation import require_type
 
 IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]+")
 VARIABLES = "variables"
@@ -89,9 +94,8 @@ class Pangolin:
         if data is not None:
             arguments.update(headers={**self.headers, "Content-Type": "application/json"}, data=data)
         response = self.service.request(method, path, **arguments)
-        if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
-            raise ValueError(f"Pangolin did not return a valid response for {operation}.")
-        return response["data"]
+        result = response.get("data") if isinstance(response, dict) else None
+        return require_type(result, dict, f"Pangolin did not return a valid response for {operation}.")
 
     def site(self, name, *, optional=False, operation="read site"):
         if not IDENTIFIER.fullmatch(name):
@@ -117,7 +121,7 @@ class Pangolin:
             if error.status == 404:
                 return None
             raise
-        data = result.get("data")
+        data = result.get("data") if isinstance(result, dict) else None
         if not isinstance(data, dict) or str(data.get("siteId")) != identifier:
             raise ValueError("Pangolin did not return the expected site.")
         return data
@@ -155,7 +159,8 @@ class Pangolin:
             ):
                 return "site-has-dependencies"
             current = self.site(name, optional=True)
-            if not current or current["siteId"] != site["siteId"] or current.get("type") != "newt":
+            if (not current or current["siteId"] != site["siteId"]
+                    or current.get("niceId") != name or current.get("type") != "newt"):
                 return "identity-mismatch"
             if current.get("online") is not False:
                 return "site-online"
@@ -170,7 +175,7 @@ class Pangolin:
             "DELETE", f"/v1/site/{identifier}?deleteResources=false",
             headers=self.headers, operation="retire Newt site",
         )
-        if result.get("success") is not True:
+        if not isinstance(result, dict) or result.get("success") is not True:
             raise ValueError("Pangolin did not confirm site removal.")
         return "removed"
 
@@ -197,12 +202,11 @@ def enroll_site(api, device, *, runs, bao=None, apply=False, ipv4=None, site_onl
         return {"action": "reuse" if site else "create", "site": safe_site(site) if site else None}
 
     with device_lock(runs.database, device):
-        history = runs.list(name)
-        if not history or history[0]["next_step"] == "ssh":
+        run = runs.latest(name)
+        if not run or run["next_step"] == "ssh":
             raise ValueError("Complete SSH enrollment before enrolling in Pangolin.")
-        if not site_only and history[0]["next_step"] not in (STACK_STEP, SITE_STEP, "verify", None):
+        if not site_only and run["next_step"] not in (STACK_STEP, SITE_STEP, "verify", None):
             raise ValueError("Complete Periphery preparation before enrolling in Pangolin.")
-        run = history[0]
         step = run["next_step"]
         owned = {
             entry["reference"]: Ownership(entry["ownership"])

@@ -1,0 +1,120 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  authentik-etcd:
+    cap_drop:
+      - ALL
+    cpus: 0.5
+    environment:
+      ETCD_ADVERTISE_CLIENT_URLS: https://${AUTH_ORIGIN_IP}:12379
+      ETCD_AUTO_COMPACTION_MODE: periodic
+      ETCD_AUTO_COMPACTION_RETENTION: 1h
+      ETCD_CERT_FILE: /tls/node.crt
+      ETCD_CLIENT_CERT_AUTH: 'true'
+      ETCD_DATA_DIR: /data
+      ETCD_INITIAL_ADVERTISE_PEER_URLS: https://${AUTH_ORIGIN_IP}:12380
+      ETCD_INITIAL_CLUSTER: ${AUTHENTIK_ETCD_MEMBERS:?Set the three named etcd voters}
+      ETCD_INITIAL_CLUSTER_STATE: ${AUTHENTIK_ETCD_STATE:-new}
+      ETCD_INITIAL_CLUSTER_TOKEN: ${AUTHENTIK_ETCD_TOKEN:-authentik-production}
+      ETCD_KEY_FILE: /tls/node.key
+      ETCD_LISTEN_CLIENT_URLS: https://0.0.0.0:2379
+      ETCD_LISTEN_PEER_URLS: https://0.0.0.0:2380
+      ETCD_LOG_LEVEL: warn
+      ETCD_NAME: ${HOSTNAME}
+      ETCD_PEER_CERT_ALLOWED_CN: ${AUTHENTIK_ETCD_PEER_NAMES:?Set the three etcd TLS peer names}
+      ETCD_PEER_CERT_FILE: /tls/node.crt
+      ETCD_PEER_CLIENT_CERT_AUTH: 'true'
+      ETCD_PEER_KEY_FILE: /tls/node.key
+      ETCD_PEER_TRUSTED_CA_FILE: /tls/ca.crt
+      ETCD_QUOTA_BACKEND_BYTES: '67108864'
+      ETCD_TRUSTED_CA_FILE: /tls/ca.crt
+    healthcheck:
+      interval: 10s
+      retries: 8
+      start_period: 15s
+      test: [CMD, /usr/local/bin/etcdctl, '--endpoints=https://127.0.0.1:2379', --cacert=/tls/ca.crt, --cert=/tls/node.crt, --key=/tls/node.key, endpoint, health]
+      timeout: 5s
+    image: gcr.io/etcd-development/etcd:v3.6.16@sha256:b29d816b546a1966fe7034a33b34e231fa98c47ce4d2883f70b0555020b22132
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-etcd
+      wud.watch: 'false'
+    mem_limit: 256m
+    memswap_limit: 256m
+    networks:
+      - default
+    ports:
+      - ${AUTH_ORIGIN_IP}:12379:2379
+      - ${AUTH_ORIGIN_IP}:12380:2380
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/etcd
+        target: /data
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/runtime/etcd
+        target: /tls
+        type: bind
+
+  authentik-openbao-agent:
+    cap_drop:
+      - ALL
+    command:
+      - agent
+      - -config=/etc/authentik/agent.hcl
+    extra_hosts:
+      - ${OPENBAO_HOSTNAME:?Set the OpenBao ingress name}=${HOMELAB_INGRESS_IP:?Set the OpenBao LAN VIP}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD-SHELL, test -s /rendered/etcd/node.key]
+      timeout: 5s
+    image: ghcr.io/openbao/openbao:2.7.2@sha256:5046911075e137e154ce49ab051502f4ec7cf367d484ae4a4dce665d9b90561f
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: authentik-openbao-agent
+      wud.watch: 'false'
+    mem_limit: 112m
+    memswap_limit: 112m
+    networks:
+      - default
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:uid=1000,gid=1000,mode=0700
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/config
+        target: /etc/authentik
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTH_ORIGIN_ROOT}/role
+        target: /role
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTH_ORIGIN_ROOT}/runtime
+        target: /rendered
+        type: bind

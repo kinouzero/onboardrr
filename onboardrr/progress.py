@@ -7,7 +7,6 @@ import sys
 from contextlib import contextmanager
 from contextvars import ContextVar
 
-
 EVENT_FD = "ONBOARDRR_TUI_EVENT_FD"
 event_fd = ContextVar("onboardrr_event_fd", default=None)
 

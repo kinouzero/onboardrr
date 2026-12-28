@@ -1,26 +1,30 @@
-"""Install optional platform stacks from the primary NAS references."""
+"""Install optional platform stacks from the bundled Compose templates."""
 
 import hashlib
 import json
 import re
-import subprocess
 from pathlib import Path
 
 import yaml
 
 from . import ssh
+from .compose_templates import load_template
+from .deployment_images import (
+    deployment_observations,
+    resolve_deployment_images,
+    target_architecture,
+)
+from .http_json import HttpTransportError
 from .inventory import NAS_PROFILE, PROFILE, PROFILES, SERVER_PROFILE
-from .kuma import kuma_on_host, kuma_tcp_values
-from .primary_storage import storage_endpoint
-from .runtime import system_environment
+from .kuma import kuma_tcp_values
+from .recovery_reviews import protect_reviewed_projects
 from .storage import device_lock
-
 
 OPENBAO_SERVICES = ("openbao", "openbao-postgres")
 PLATFORM_STACKS = {
     "openbao": OPENBAO_SERVICES,
-    "authentik": ("authentik-postgres", "authentik-server", "authentik-valkey", "authentik-worker"),
-    "komodo": ("komodo", "komodo-agent", "komodo-mongodb"),
+    "authentik": ("authentik-postgres", "authentik-server", "authentik-worker"),
+    "komodo": ("komodo", "komodo-ferretdb", "komodo-postgres"),
     "pangolin": ("pangolin", "pangolin-gerbil", "pangolin-postgres", "pangolin-traefik"),
 }
 PLATFORM_PROFILES = {
@@ -32,30 +36,14 @@ PLATFORM_PROFILES = {
 REQUIRED_VARIABLE = re.compile(r"(?<!\$)\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?\?[^}]*)?\}")
 
 
-def stack_reference(storage, stack):
+def stack_template(stack):
     if stack not in PLATFORM_STACKS:
         raise ValueError("Select OpenBao, Authentik, Komodo, or Pangolin.")
     project = "secrets" if stack == "openbao" else stack
-    reference = f"/share/compose/zero/docker-compose.{project}.yml"
-    try:
-        result = subprocess.run(
-            ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=6",
-             *storage.ssh_args(), f"head -c 262145 {reference}"],
-            capture_output=True, check=True, timeout=20, env=system_environment(),
-        )
-        if not 0 < len(result.stdout) <= 262144:
-            raise ValueError("The platform Compose reference is missing or too large.")
-        source = result.stdout.decode().replace("/home/${USER}/", "${ONBOARDRR_HOME}/")
-        if stack == "openbao":
-            source = re.sub(r"/home/\$\{USER(?::-[^}]+)?\}/", "${HOME}/", result.stdout.decode())
-            source = re.sub(r"\$\{HOSTNAME(?::-[^}]+)?\}", "${DOCKER_HOSTNAME}", source)
-        model = yaml.safe_load(source)
-    except (OSError, subprocess.SubprocessError, UnicodeError, yaml.YAMLError) as error:
-        raise ValueError(f"Could not read the {stack} Compose reference from the primary NAS.") from error
-    if (not isinstance(model, dict) or model.get("name") != project
-            or not isinstance(model.get("services"), dict) or set(model["services"]) != set(PLATFORM_STACKS[stack])):
-        raise ValueError(f"The primary NAS returned an unexpected {stack} Compose project.")
-    return model, hashlib.sha256(result.stdout).hexdigest()
+    model = load_template(stack)
+    if model.get("name") != project or not set(PLATFORM_STACKS[stack]) <= model["services"].keys():
+        raise ValueError(f"Compose template {stack}.yml must keep its project name and required services.")
+    return model
 
 
 class ComposeDumper(yaml.SafeDumper):
@@ -75,7 +63,7 @@ class ComposeDumper(yaml.SafeDumper):
         return node
 
 
-def platform_compose(model):
+def platform_compose(model, *, preserve_restart=False):
     services = {}
     for name, source in sorted(model["services"].items()):
         service = dict(source)
@@ -86,7 +74,8 @@ def platform_compose(model):
             service["environment"] = sorted(environment, key=lambda item: item.partition("=")[0])
         if "network_mode" not in service:
             service.setdefault("networks", ["default"])
-        service["restart"] = "always"
+        if not preserve_restart or "restart" not in service:
+            service["restart"] = "always"
         services[name] = dict(sorted(service.items()))
 
     sections = []
@@ -111,35 +100,22 @@ PANGOLIN_PORT_ALIASES = {
 
 
 def pangolin_published_ports(gerbil):
-    defaults = {}
     ports = []
     for item in gerbil.get("ports", []):
         if isinstance(item, str):
             published, _, target = item.partition(":")
             if published.isdecimal() and (alias := PANGOLIN_PORT_ALIASES.get(target)):
-                fallback = f"ONBOARDRR_{alias}"
-                defaults[fallback] = published
-                item = f"${{{alias}:-${{{fallback}}}}}:{target}"
+                item = f"${{{alias}:-{published}}}:{target}"
         ports.append(item)
     gerbil["ports"] = ports
-    return defaults
 
 
-def stack_payload(model, stack, name, apply, *, kuma_local=None):
+def stack_payload(model, stack, name, apply):
     services = model["services"]
-    port_defaults = {}
     if stack == "pangolin" and (gerbil := services.get("pangolin-gerbil")):
-        port_defaults = pangolin_published_ports(gerbil)
-    if stack == "komodo":
-        core = model["services"]["komodo"]
-        core["command"] = ["/bin/bash", "/run/komodo-openbao/watch-core.sh"]
-        core.setdefault("environment", {})["KOMODO_CONFIG_PATHS"] = "/config,/run/komodo-openbao/rendered/core.config.toml"
-        core.setdefault("volumes", []).extend([
-            "${ONBOARDRR_HOME}/.config/docker/openbao/komodo/watch-core.sh:/run/komodo-openbao/watch-core.sh:ro",
-            "${ONBOARDRR_KOMODO_RENDERED}:/run/komodo-openbao/rendered:ro",
-        ])
+        pangolin_published_ports(gerbil)
     probe_ports = {
-        "komodo": {"komodo": {"9120": "KOMODO_PORT"}, "komodo-agent": {"8120": "KOMODO_PORT_AGENT"}},
+        "komodo": {"komodo": {"9120": "KOMODO_PORT"}},
         "pangolin": {"pangolin-gerbil": {"3003": "GERBIL_PORT"}},
     }
     for service, ports in probe_ports.get(stack, {}).items():
@@ -149,21 +125,15 @@ def stack_payload(model, stack, name, apply, *, kuma_local=None):
                 if isinstance(argument, str):
                     for port, alias in ports.items():
                         argument = re.sub(rf"(127\.0\.0\.1[:/]|localhost:){port}(?![0-9])",
-                                          lambda match: match[1] + f"${{{alias}}}", argument)
+                                          rf"\g<1>${{{alias}}}", argument)
                     test[index] = argument
-    if kuma_local is not None:
-        hostname = "${DOCKER_HOSTNAME}" if stack == "openbao" else "${HOSTNAME}"
-        connection = ('"socket", "/var/run/docker.sock"' if kuma_local
-                      else '"tcp", "http://${HOST_IP}:${DOCKER_API_PORT}"')
-        for service in model["services"].values():
-            labels = service.get("labels", {})
-            if "kuma.__docker" in labels:
-                labels["kuma.__docker"] = f'"{hostname}", {connection}'
+    for service in services.values():
+        labels = service.get("labels", {})
+        if "kuma.__docker" in labels:
+            labels["kuma.__docker"] = '"${HOSTNAME}", "${HOST_IP}"'
     compose = yaml.safe_dump(model, sort_keys=False) if stack == "openbao" else platform_compose(model)
     request = {"name": name, "stack": stack, "compose": compose,
                "required": sorted(set(REQUIRED_VARIABLE.findall(compose))), "apply": apply}
-    if port_defaults:
-        request["port_defaults"] = port_defaults
     if stack == "komodo":
         from .linux import PROVISIONING
 
@@ -181,7 +151,8 @@ def merge_openbao(model, current):
             raise ValueError
         names = set(services)
         if names <= {"openbao-agent-compose", "openbao-agent-komodo"}:
-            services.update(model["services"])
+            for name, service in model["services"].items():
+                services.setdefault(name, service)
             for key, value in model.items():
                 if key in ("name", "services"):
                     continue
@@ -200,70 +171,27 @@ def merge_openbao(model, current):
     return existing
 
 
-def use_ferretdb(model):
-    services = model["services"]
-    mongo = services.pop("komodo-mongodb")
-    core = services["komodo"]
-    core["depends_on"].pop("komodo-mongodb")
-    core["depends_on"]["komodo-ferretdb"] = {"condition": "service_started"}
-    core["environment"]["KOMODO_DATABASE_ADDRESS"] = "komodo-ferretdb:27017"
-    core["environment"]["KOMODO_DATABASE_PASSWORD"] = "${POSTGRES_PASSWORD}"
-    network = mongo.get("networks", ["default"])
-    credentials = {"POSTGRES_DB": "postgres", "POSTGRES_PASSWORD": "${POSTGRES_PASSWORD}", "POSTGRES_USER": "${USER}"}
-    common = {"restart": "always", "networks": network}
-    def labels(name, icon, repository):
-        return {
-            "docker.stack": mongo["labels"]["docker.stack"],
-            "homepage.group": "Databases",
-            "homepage.href": "${URL_DB}",
-            "homepage.icon": icon,
-            "homepage.name": name,
-            "komodo.skip": None,
-            "kuma.__docker": mongo["labels"].get("kuma.__docker", '"${HOSTNAME}", "socket", "/var/run/docker.sock"'),
-            "wud.display.icon": icon,
-            "wud.display.name": name,
-            "wud.link.template": f"https://github.com/FerretDB/{repository}/releases",
-            "wud.watch": "true",
-        }
-
-    services["komodo-postgres"] = {
-        **common,
-        "image": "ghcr.io/ferretdb/postgres-documentdb:17-0.107.0-ferretdb-2.7.0",
-        "labels": labels("komodo-postgres", "sh-postgresql", "documentdb"),
-        "environment": credentials,
-        "volumes": ["${ONBOARDRR_HOME}/.config/docker/komodo/db/documentdb:/var/lib/postgresql/data"],
-        "healthcheck": {"test": ["CMD", "pg_isready", "-d", "postgres", "-U", "${USER}"],
-                        "interval": "5s", "timeout": "5s", "retries": 12},
-    }
-    services["komodo-ferretdb"] = {
-        **common,
-        "image": "ghcr.io/ferretdb/ferretdb:2.7.0",
-        "labels": labels("komodo-ferretdb", "sh-ferretdb", "FerretDB"),
-        "environment": {
-            "FERRETDB_POSTGRESQL_URL": "postgres://komodo-postgres:5432/postgres",
-            "PGUSER": credentials["POSTGRES_USER"], "PGPASSWORD": credentials["POSTGRES_PASSWORD"],
-        },
-        "depends_on": {"komodo-postgres": {"condition": "service_healthy"}},
-        "volumes": ["${ONBOARDRR_HOME}/.config/docker/komodo/db/ferretdb:/state"],
-    }
-    services["komodo-postgres"]["labels"].update({
-        "wud.tag.include": r"^\d+-\d+\.\d+\.\d+-ferretdb-2\.\d+\.\d+$$",
-        "wud.tag.transform": r"^\d+-(\d+\.\d+\.\d+)-ferretdb-.*$$ => $$1",
-    })
-    services["komodo-ferretdb"]["labels"]["wud.tag.include"] = r"^2\.\d+\.\d+$$"
+def keep_ferretdb_state(model):
+    mounts = model["services"]["komodo-ferretdb"].get("volumes", [])
+    previous = "${HOME}/.config/docker/komodo/db/ferretdb:/state"
+    if previous in mounts:
+        return
+    if "ferretdb_state:/state" not in mounts:
+        raise ValueError("Check the custom FerretDB mount against the existing local state.")
+    mounts[mounts.index("ferretdb_state:/state")] = previous
+    model["volumes"].pop("ferretdb_state")
 
 
 def install_stack(database, device, stack, public_key, known_hosts, *, apply, prepare_agent):
     if device["profile"] not in PLATFORM_PROFILES.get(stack, ()):
         raise ValueError(f"Installing {stack} is unavailable for the {device['profile']} profile.")
-    model, reference_digest = stack_reference(storage_endpoint(database), stack)
+    protect_reviewed_projects(device, [{"name": stack}])
+    model = stack_template(stack)
     key = ssh.load_public_key(Path(public_key).expanduser())
     nas = device["profile"] == NAS_PROFILE
     backend = None
-    prefer_ferretdb = device["profile"] == PROFILE
     if stack == "komodo":
-        payload = json.dumps({"name": device["name"], "stack": stack, "probe": True,
-                              "prefer_ferretdb": prefer_ferretdb}).encode()
+        payload = json.dumps({"name": device["name"], "stack": stack, "probe": True}).encode()
         with ssh.agent_identity(key) as identity, ssh.connect(device, known_hosts, key=identity) as client:
             probe = json.loads(ssh.script(client, "platform_stack.py", payload, entware=nas))
         if probe.get("error"):
@@ -271,32 +199,52 @@ def install_stack(database, device, stack, public_key, known_hosts, *, apply, pr
         if probe.get("blockers"):
             return {"device": device["name"], "stack": stack, "blockers": probe["blockers"]}
         backend = probe["backend"]
-        if backend == "ferretdb":
-            use_ferretdb(model)
+        if probe.get("ferretdb_bind"):
+            keep_ferretdb_state(model)
     # Preparation takes its own device lock before the Compose transaction.
     if apply and stack != "openbao":
         prepare_agent()
-    with device_lock(database, device), ssh.agent_identity(key) as identity:
-        with ssh.connect(device, known_hosts, key=identity) as client:
-            def run(payload):
-                result = json.loads(ssh.script(client, "platform_stack.py", json.dumps(payload).encode(),
-                                               timeout=900, entware=device["profile"] == NAS_PROFILE))
-                if result.get("error"):
-                    raise ValueError(result["error"])
-                return result
+    with (
+        device_lock(database, device),
+        ssh.agent_identity(key) as identity,
+        ssh.connect(device, known_hosts, key=identity) as client,
+    ):
+        def run(payload):
+            result = json.loads(ssh.script(client, "platform_stack.py", json.dumps(payload).encode(),
+                                           timeout=900, entware=device["profile"] == NAS_PROFILE))
+            if result.get("error"):
+                raise ValueError(result["error"])
+            return result
 
-            kuma_local = kuma_on_host(client, entware=nas)
-            kuma_tcp = {} if kuma_local else kuma_tcp_values(device)
-            if stack == "openbao":
-                current = run({"name": device["name"], "stack": stack, "read": True}).get("compose", "")
-                model = merge_openbao(model, current)
-                request = stack_payload(model, stack, device["name"], apply, kuma_local=kuma_local)
-                request["kuma_tcp"] = kuma_tcp
-                request["previous_digest"] = hashlib.sha256(current.encode()).hexdigest()
-                return {**run(request), "services": list(model["services"])}
-            request = stack_payload(model, stack, device["name"], apply, kuma_local=kuma_local)
+        kuma_tcp = kuma_tcp_values(device)
+        if stack == "openbao":
+            current = run({"name": device["name"], "stack": stack, "read": True}).get("compose", "")
+            merged = merge_openbao(model, current)
+            images = {}
+            if merged["services"]["openbao"] is model["services"]["openbao"]:
+                try:
+                    observations = deployment_observations()
+                except HttpTransportError:
+                    # The secret store may be offline while bootstrapping its own server.
+                    observations = []
+                images = resolve_deployment_images(model, target_architecture(client), device["name"],
+                                                  observations=observations)
+            model = merged
+            request = stack_payload(model, stack, device["name"], apply)
             request["kuma_tcp"] = kuma_tcp
-            request["reference_digest"] = reference_digest
-            if backend:
-                request.update(backend=backend, prefer_ferretdb=prefer_ferretdb)
-            return run(request)
+            request["previous_digest"] = hashlib.sha256(current.encode()).hexdigest()
+            return {**run(request), "services": list(model["services"]), "image_updates": images}
+        images = resolve_deployment_images(model, target_architecture(client), device["name"])
+        request = stack_payload(model, stack, device["name"], apply)
+        request["kuma_tcp"] = kuma_tcp
+        if backend:
+            request["backend"] = backend
+            request["ferretdb_bind"] = probe.get("ferretdb_bind", False)
+        result = {**run(request), "image_updates": images}
+        if stack == "komodo":
+            # Local Periphery must follow the Core image version.
+            image = model["services"]["komodo"]["image"]
+            version = image.rsplit(":", 1)[-1]
+            if re.fullmatch(r"\d+\.\d+\.\d+", version):
+                result["periphery_version"] = version
+        return result

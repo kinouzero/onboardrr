@@ -1,0 +1,170 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  pangolin:
+    container_name: pangolin
+    environment:
+      EMAIL_SMTP_PASS: ${SMTP_PASSWORD:?Set the shared SMTP password}
+      EMAIL_SMTP_USER: ${EMAIL:?Set the shared SMTP username}
+      SERVER_SECRET: ${PANGOLIN_SERVER_SECRET}
+    healthcheck:
+      interval: 3s
+      retries: 15
+      test: [CMD, curl, -f, 'http://localhost:${PANGOLIN_PORT}/api/v1/']
+      timeout: 3s
+    image: fosrl/pangolin:postgresql-1.28.3@sha256:a2358f3b0b558c3512bdfcc6e475b1d7c396d38c581d70004b38f33b83ed5903
+    labels:
+      docker.stack: pangolin
+      homepage.group: Monitor
+      homepage.href: ${URL_PANGOLIN}
+      homepage.icon: sh-pangolin
+      homepage.name: pangolin
+      homepage.weight: 1
+      homepage.widget.key: ${PANGOLIN_API_KEY}
+      homepage.widget.org: ${PANGOLIN_ORG_ID}
+      homepage.widget.type: pangolin
+      homepage.widget.url: http://pangolin:${PANGOLIN_PORT_API}
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-pangolin
+      wud.display.name: pangolin
+      wud.link.template: https://github.com/fosrl/pangolin/releases
+      wud.tag.include: ^postgresql-\d+\.\d+\.\d+$$
+    networks:
+      default:
+        mac_address: ${PANGOLIN_APP_MAC:-}
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/pangolin/config:/app/config
+      - ${HOME}/.config/docker/pangolin/traefik/letsencrypt:/app/config/letsencrypt
+      - /etc/localtime:/etc/localtime:ro
+
+  pangolin-gerbil:
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    command:
+      - --generateAndSaveKeyTo=/var/config/key
+      - --reachableAt=http://pangolin-gerbil:${GERBIL_PORT}
+      - --remoteConfig=http://pangolin:${PANGOLIN_PORT}/api/v1/
+    container_name: pangolin-gerbil
+    depends_on:
+      pangolin:
+        condition: service_healthy
+    dns: ${PANGOLIN_INGRESS_DNS:-}
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        if [ -n "$$PANGOLIN_FENCE_RUNTIME_DIR" ]; then
+          until [ -r /run/onboardrr-pangolin/fence-ready ]; do sleep 1; done
+        fi
+        exec /entrypoint.sh "$$@"
+      - gerbil-fence-ready
+    environment:
+      PANGOLIN_FENCE_RUNTIME_DIR: ${PANGOLIN_FENCE_RUNTIME_DIR:-}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD-SHELL, 'wget -S -O /dev/null http://127.0.0.1:3003 2>&1 | grep -q ''HTTP/'' || exit 1']
+      timeout: 10s
+    image: fosrl/gerbil:1.6.0@sha256:420f5210b6d1a6d3035f15c3938b5289fee5aeff51ffdcb9b217838338908885
+    labels:
+      docker.stack: pangolin
+      homepage.group: Pangolin
+      homepage.icon: sh-pangolin
+      homepage.name: pangolin-gerbil
+      homepage.weight: 2
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-pangolin
+      wud.display.name: pangolin-gerbil
+      wud.link.template: https://github.com/fosrl/gerbil/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    networks:
+      default:
+        mac_address: ${PANGOLIN_GERBIL_MAC:-}
+    ports:
+      - 8080:80
+      - 8443:443
+      - 21820:21820/udp
+      - 51820:51820/udp
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/pangolin/gerbil:/var/config
+      - /etc/localtime:/etc/localtime:ro
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_FENCE_RUNTIME_DIR:-${HOME}/.config/docker/pangolin/config}
+        target: /run/onboardrr-pangolin
+        type: bind
+
+  pangolin-traefik:
+    command:
+      - --configFile=/etc/traefik/traefik_config.yml
+    container_name: pangolin-traefik
+    depends_on:
+      pangolin:
+        condition: service_healthy
+      pangolin-gerbil:
+        condition: service_started
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |-
+        if [ -n "$$PANGOLIN_FENCE_RUNTIME_DIR" ]; then
+          until [ -r /run/onboardrr-pangolin/fence-ready ]; do sleep 1; done
+        fi
+        ready=0
+        for attempt in 1 2 3 4 5 6 7 8 9 10; do
+          if timeout 3 nslookup plugins.traefik.io >/dev/null 2>&1; then
+            ready=$$((ready + 1))
+            if [ "$$ready" -eq 2 ]; then
+              exec /entrypoint.sh "$$@"
+            fi
+          else
+            ready=0
+          fi
+          sleep 2
+        done
+        printf '%s\n' 'Traefik startup blocked: plugin DNS is unavailable.' >&2
+        exit 1
+      - traefik-dns-ready
+    environment:
+      PANGOLIN_FENCE_RUNTIME_DIR: ${PANGOLIN_FENCE_RUNTIME_DIR:-}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD, wget, --spider, -q, 'http://localhost/ping']
+      timeout: 10s
+    image: traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267
+    labels:
+      docker.stack: pangolin
+      homepage.group: Pangolin
+      homepage.icon: sh-traefik
+      homepage.name: pangolin-traefik
+      homepage.weight: 3
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-traefik
+      wud.display.name: pangolin-traefik
+      wud.link.template: https://github.com/traefik/traefik-library-image
+      wud.tag.include: ^v\d+\.\d+\.\d+$$
+    network_mode: service:pangolin-gerbil
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/pangolin/traefik/config:/etc/traefik
+      - ${HOME}/.config/docker/pangolin/traefik/letsencrypt:/letsencrypt
+      - /etc/localtime:/etc/localtime:ro
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_FENCE_RUNTIME_DIR:-${HOME}/.config/docker/pangolin/config}
+        target: /run/onboardrr-pangolin
+        type: bind

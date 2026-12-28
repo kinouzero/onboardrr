@@ -1,0 +1,62 @@
+services:
+  openbao-snapshot:
+    cap_drop:
+      - ALL
+    command:
+      - python
+      - -I
+      - -B
+      - /app/snapshot.py
+    environment:
+      OPENBAO_SNAPSHOT_OFFSET_SECONDS: ${OPENBAO_SNAPSHOT_OFFSET_SECONDS:?Set the per-host capture offset}
+      OPENBAO_SNAPSHOT_URL: ${OPENBAO_SNAPSHOT_URL:?Set the OpenBao LAN URL}
+    image: python:3.13-bookworm@sha256:24350ce1cdf71fde4eb6b32c42047cb2e822b461d9ec32308138e0fec7d450c4135
+    init: true
+    labels:
+      docker.stack: secrets
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+      komodo.skip: ''
+    mem_limit: 128m
+    networks:
+      - default
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: ${OPENBAO_SNAPSHOT_UID:?Set the SSD owner UID}:${OPENBAO_SNAPSHOT_GID:?Set the SSD owner GID}
+    volumes:
+      - type: bind
+        source: ${OPENBAO_SNAPSHOT_IDENTITY_DIR:?Set the OpenBao AppRole files}
+        target: /run/openbao-snapshot/identity
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OPENBAO_SNAPSHOT_RECIPIENTS_FILE:?Set the public age recipient file}
+        target: /run/openbao-snapshot/recipients.txt
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${OPENBAO_SNAPSHOT_OUTPUT_DIR:?Set the marked SSD recovery directory}
+        target: /recovery
+        bind:
+          create_host_path: false
+      - bind:
+          create_host_path: false
+        source: ${OPENBAO_SNAPSHOT_SOURCE_FILE:?Set the reviewed snapshot worker source}
+        target: /app/snapshot.py
+        type: bind
+        read_only: true
+      - bind:
+          create_host_path: false
+        source: ${OPENBAO_SNAPSHOT_AGE:?Set a local official age binary}
+        target: /usr/local/bin/age
+        type: bind
+        read_only: true
+
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME:?Set the existing Pi default network name}

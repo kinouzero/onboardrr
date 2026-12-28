@@ -1,7 +1,6 @@
 """Inspect or repair existing storage on a Linux device during IP sync."""
 
 import json
-import os
 import re
 import shutil
 import subprocess
@@ -11,49 +10,59 @@ from pathlib import Path
 
 
 def run(*args):
-    return subprocess.run(args, capture_output=True, text=True, timeout=12)
+    return subprocess.run(args, capture_output=True, text=True, timeout=12, check=False)
 
 
 def inspect_storage(request):
     address, name = request["storage_ip"], request["device"]
+    agent = run("docker", "inspect", "--type", "container", "komodo-agent") if shutil.which("docker") else None
+    container = json.loads(agent.stdout)[0] if agent and agent.returncode == 0 else {}
+    if agent and agent.returncode and "No such" not in agent.stderr:
+        raise ValueError("Could not inspect the existing Docker Periphery container.")
+    if any(mount.get("Type") == "volume" and mount.get("Name") == f"{name}_periphery_data"
+           for mount in container.get("Mounts", [])):
+        volume = run("docker", "volume", "inspect", f"{name}_periphery_data")
+        if volume.returncode:
+            raise ValueError("Could not inspect the local Periphery volume.")
+        details, = json.loads(volume.stdout)
+        if details.get("Driver") != "local" or details.get("Options"):
+            raise ValueError("The Periphery data volume must use local Docker storage.")
+        return {"mounts_pending": False, "nfs_exports": [], "start_periphery": False, "nfs_client": None}
     fstab = Path("/etc/fstab")
     original = fstab.read_text()
     lines = original.splitlines(keepends=True)
     mounts = {}
     dedicated = False
     export = f"/onboardrr-{name}"
+    desired = f"{address}:{export}"
     legacy = f"/docker/komodo/data/{name}"
     periphery_root = Path(f"/share{legacy}")
     nas_names = set(request["storage_names"]) | {address}
+    seen_target = False
     for index, line in enumerate(lines):
         fields = line.split()
         if len(fields) < 4 or line.lstrip().startswith("#"):
             continue
         source, target, kind = fields[:3]
         target = Path(target)
-        if kind in {"nfs", "nfs4"} and target == periphery_root and source in {
-            f"{host}:{export}" for host in nas_names
-        }:
-            dedicated = True
-            desired = f"{address}:{export}"
-        else:
+        if target != periphery_root:
             continue
-        if target in mounts:
+        if seen_target:
             raise ValueError(f"Multiple fstab entries exist for {target}.")
+        seen_target = True
+        if kind not in {"nfs", "nfs4"} or source not in {f"{host}:{export}" for host in nas_names}:
+            continue
+        dedicated = True
         active = run("findmnt", "-n", "--mountpoint", str(target), "-o", "SOURCE,FSTYPE")
         if active.returncode not in {0, 1} or (active.returncode == 0 and active.stdout.strip() not in {
             f"{endpoint} {fstype}" for endpoint in (source, desired)
-            for fstype in {"nfs", "nfs4"}
+            for fstype in ("nfs", "nfs4")
         }):
             raise ValueError(f"Unexpected mount at {target}.")
         mounts[target] = active.returncode == 0
         if source != desired:
             lines[index] = re.sub(r"^(\s*)\S+", lambda match: match[1] + desired, line, count=1)
 
-    agent = run("docker", "inspect", "--type", "container", "komodo-agent") if shutil.which("docker") else None
-    container = json.loads(agent.stdout)[0] if agent and agent.returncode == 0 else {}
-    if agent and agent.returncode and "No such" not in agent.stderr:
-        raise ValueError("Could not inspect the existing Docker Periphery container.")
     paths = {export} if dedicated else set()
     agent_uses_nfs = dedicated and any(mount["Source"] == str(periphery_root)
                                       for mount in container.get("Mounts", []))

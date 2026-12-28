@@ -145,6 +145,12 @@ MIGRATIONS = (
            PRIMARY KEY (device_id, origin, agent_id, source)
         )""",
     ),
+    (
+        """CREATE TABLE IF NOT EXISTS glances_enrollments (
+           device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
+           registration TEXT NOT NULL
+        )""",
+    ),
 )
 
 

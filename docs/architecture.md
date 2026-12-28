@@ -1,96 +1,154 @@
-# Onboardrr MVP architecture
+# Onboardrr architecture
 
-## Controller and first target
+Onboardrr runs on the operator's computer. The terminal interface and CLI
+use the same commands to prepare hosts over SSH, deploy Docker Compose
+projects on those hosts, and register them with central services. The
+controller can exit after provisioning. Docker and the installed agents
+continue running on each host.
 
-The first release uses a Python CLI on a single self-hosted controller.
-SQLite stores device identities, run checkpoints, and resource ownership.
-Ansible handles Linux, Docker, mounts, and host-specific configuration over
-SSH. Dedicated connectors handle Goku, Komodo, and Pangolin. Komodo will manage
-deployed stacks after enrollment, including Pangolin and Newt secrets.
-OpenBao KV v2 supplies deployment credentials for Goku and Periphery bootstrap.
-A web interface can follow once the CLI workflow is validated.
+## Where state lives
 
-| Profile | MVP platform | Default modules |
+| Location | Responsibility |
+| --- | --- |
+| Controller | The [Textual interface](../onboardrr/tui.py) runs CLI commands and displays progress and results. The [command dispatcher](../onboardrr/__main__.py) calls provisioning and integration modules. |
+| Controller SQLite database | Device identities, SSH endpoints, profiles, primary NAS selection, provisioning history, and resource ownership. The default file is `$XDG_STATE_HOME/onboardrr/inventory.sqlite3`, falling back to `~/.local/state/onboardrr/inventory.sqlite3`. |
+| Target host | The operator's `~/.docker/compose/` contains the active manifests. Docker manages containers and named volumes. Private settings, agent credentials, and rendered configuration live under the target account's `~/.config/`. |
+| OpenBao | KV v2 records supply host and service settings, integration credentials, and project secrets. Each host's configured agents render the values needed at runtime. |
+| Central services | Komodo tracks servers and Periphery connectivity. Pangolin manages sites and private routes. Monitoring, Termix, Portabase, and Zerobyte maintain their own registrations. |
+
+The distinction matters during recovery. Restoring the controller database
+recovers the inventory and history. Recovering a host also requires its
+persistent data, credentials, and any local keys needed to resume its identity.
+
+The [terminal action catalog](../onboardrr/tui_actions.py) defines the
+profile-specific actions, component lists, and CLI arguments. The main
+interface filters that catalog for both navigation and command search.
+[Dialogs](../onboardrr/tui_dialogs.py) collect user input, while the
+[result parser](../onboardrr/tui_results.py) interprets structured command
+reports independently of the visible log buffer.
+
+## Target profiles
+
+Start with an installed OS, an SSH account, and a verified host key. The
+[Linux role](../provisioning/roles/linux/tasks/main.yml) validates the OS,
+architecture, and systemd before applying changes. Linux preparation and
+Wi-Fi use Ansible on the controller. Other operations use SSH to run
+[target-side helpers](../onboardrr/remote) or call service APIs.
+
+| Inventory profile | Platform | Preparation |
 | --- | --- | --- |
-| `raspberry-pi` | Raspberry Pi OS Lite 64-bit, Debian 13 (Trixie), ARM64. Hardware acceptance pending. | SSH checks and key setup, Docker Compose, Goku mounts and aliases, Komodo Periphery, baseline stacks, and Pangolin Newt. |
-| `server` | Debian 13, Ubuntu 24.04 LTS, or Linux Mint 22.x, ARM64 or x86-64. | Server tools and Docker CE on fresh installs, Goku mounts, and opt-in SMB shares, kernel tuning, NVIDIA support, and VNC. |
-| `nas` | QNAP with QTS or QuTS hero and Container Station. QTS 5.2.11 preview verified. | Native Container Station checks, Entware installation and opkg verification, and operator workspace. |
+| `raspberry-pi` | Debian-family Trixie on ARM64 | Linux and Docker preparation, Bluetooth, optional Wi-Fi and USB storage. |
+| `server` | Debian 13, Ubuntu 24.04, or Linux Mint 22.x on ARM64 or x86-64 | Linux and Docker preparation, Bluetooth, optional NVIDIA, VNC, and additional shares. |
+| `nas` | QNAP QTS or QuTS hero with Container Station | Native checks, Entware and opkg, Python, and Docker CLI access to the existing Container Station engine. |
 
-The first validation assumes an installed and SSH-accessible OS. The MVP
-excludes SD flashing, physical disk configuration, and Plex deployment or
-scheduled backups. A server can opt in to mount its Plex share. Legacy
-Raspberry Pi OS and 32-bit builds are outside the profiles.
+The inventory name identifies a device independently of its SSH address.
+`set-host` updates the endpoint while retaining the run history. Moving
+between a NAS and a Linux profile changes the checkpoint sequence. If
+history exists, `set-profile` closes any unfinished run and opens one for
+the new profile.
 
-## SSH identity and settings
+## Installation flow
 
-Inventory records contain a device name, hostname or IP, account name, and SSH
-port (22 by default). Enrollment will require a trusted SSH host key, initial
-credentials, and working sudo for host changes. Passwords will be entered
-interactively and kept out of command-line arguments, logs, and SQLite.
+The [automatic workflow](../onboardrr/automatic.py) selects defaults from
+the profile, host name, and configured integrations. The host named `zero`
+has a reduced default selection for the primary server. Platform roles are
+explicit choices. A secondary server follows the same local deployment
+path as a Raspberry Pi.
 
-The configured operator public key and the controller's execution identity
-are separate. Enrollment will preserve existing authorized keys and maintain
-the bootstrap session until it verifies a fresh login. Proof of access for
-the operator key requires access to the corresponding SSH agent. The
-controller can use a separate dedicated identity for subsequent execution.
-Private keys stay on the controller or in the agent, and password
-authentication stays available unless changed by an explicit operation.
+1. **Check the selection.** The wizard and `auto-install` preview validate
+   prerequisites locally. Use `preflight` for checks against a real host.
+   `bootstrap-key` uses the initial login to install the operator's public
+   key and verifies a fresh key-only session. The matching private key
+   stays in the operator's SSH agent.
+2. **Prepare the host.** Apply the selected system, storage, Docker,
+   authentication, and agent components. On a Pi, Wi-Fi setup can start
+   over Ethernet after key enrollment. A verified IP change can update
+   OpenBao and refresh affected stacks while the inventory keeps its SSH name.
+3. **Connect Komodo.** Register or reuse the server, check local Docker
+   readiness, and check Periphery. Automatic setup starts the agent only
+   when Docker confirms there is no running Periphery container. A failed
+   check or a name conflict stops setup for review. Its data volume is
+   `<host>_periphery_data`. Komodo Core keeps its keys in
+   `<host>_komodo_keys` on hosts running Core.
+4. **Deploy the local baseline.** Create the Pangolin site before starting
+   Newt. Onboardrr combines selected services with prepared agents in
+   `~/.docker/compose/compose.baseline.yml`. Once Newt is online, reconcile
+   the private `<host>.pang` route and peer assignments.
+5. **Verify and register integrations.** Check Docker, Compose, Periphery,
+   the expected services, and Pangolin. Automatic installation then applies
+   the selected central monitoring and Termix registrations.
 
-The bootstrap command can enroll and verify the operator key before central
-service checks are possible. This uses the initial password once and records
-key ownership while leaving the full SSH checkpoint pending.
+See [automatic installation and retirement](integrations.md#run-installation-or-retirement-automatically)
+for component choices, prerequisites, and command examples.
 
-## Deployment sequence
+### Local services and storage
 
-1. Resolve the host, verify SSH and privileges, discover existing resources,
-   and preview planned changes. A Raspberry Pi can bootstrap over Ethernet
-   and configure the optional Wi-Fi profile after SSH key enrollment. The
-   wired route remains available during wireless validation.
-2. Register or reuse the Komodo server, then establish Periphery authentication.
-3. Stage the host's Compose and environment template on verified Goku mounts.
-   Prepare the Linux host, start Periphery using its Compose file and runtime
-   environment, and verify Komodo connectivity.
-4. For each newly enrolled host except the primary Linux server, instantiate
-   `docker`, `monitoring`, and `network` from Komodo's `stack-docker`,
-   `stack-monitoring`, and `stack-network` templates. This includes secondary
-   Linux servers, Raspberry Pis, and NAS devices. Create the Pangolin site
-   and reference the device's Newt secret before deploying `network`.
-   Verify the Newt connection, then reconcile the private host alias and
-   the reciprocal Newt site assignments. The primary Linux server follows its
-   dedicated Compose bootstrap from the `stacks` repository and its
-   existing Komodo stack definitions.
-5. Report final state and write checkpoints for safe resumption. Record the
-   ownership and restoration information needed to preview device removal.
+The [baseline template](../provisioning/templates/compose/baseline.yml)
+defines three selectable groups within one Compose project. The `docker`
+group runs the LAN monitoring filter. The `monitoring` group runs Beszel,
+its private socket filter, and Node Exporter. Secondary hosts also run
+`glances-agent` in this group. The monitoring hub keeps the central Glances
+server and gateway in Komodo. The `network` group runs Newt.
+The project can also host Periphery, OpenBao Agent for Compose, and
+the dedicated OpenBao Agent for Komodo Core. Read [Docker access](docker-access.md)
+for the two filters' permissions and Periphery's administrative access.
 
-The Hole and Zero procedures provide conventions for the Compose share,
-local directories, and aliases. They also include optional setup with different
-mount and package choices. Resolve permissions from the device user. The
-Onboardrr scope records Naruto as the Periphery, stack, and Pangolin
-reference. Verify the actual file resolution, templates, API versions, and
-credential lifecycle before implementing those integrations.
+After migration, [preserved baseline services](integrations.md#deploy-the-local-baseline)
+keep their host-specific definitions, image pins, and volume references.
+On Zero, the Docker filter already provides Beszel's private socket through
+`zero-docker-beszel-api`, so the baseline skips the separate Beszel proxy.
 
-## Local run state
+The standard baseline and critical Docker volumes use local storage.
+[Primary NAS selection](integrations.md#choose-the-primary-storage-nas)
+sets the storage endpoint for workflows that still use NAS resources.
+Goku staging, SMB mounts, and NFS exports remain available for older
+deployments. Existing Periphery data can be [migrated to local storage](integrations.md#migrate-installed-komodo-storage-to-local-docker).
 
-SQLite keeps one unfinished provisioning run per device and snapshots its ordered
-steps at creation. Reopening a run exposes the first incomplete step. The store
-accepts observations only for that step, and keeps its most recent failure
-timestamp and a non-secret failure code even after it succeeds. A finished run
-stays in history when a new one is opened.
+### Platform services and secrets
 
-The executor can record resource observations before a step completes, so a
-failed step can still expose what it changed. Each observation stores a resource
-identifier, its first disposition in the run, and an opaque backup ID for
-modified resources. Connectors must pass non-secret resource identifiers, use
-previous observations on retry, and reconcile remote state if interruption
-occurs between a remote write and a local observation. Removal will use the
-history across runs to distinguish resources created by Onboardrr from resources
-it reused. The run store has no fields for credentials or raw command output.
+[Platform installation](integrations.md#install-a-platform-stack) creates
+separate host-local projects for Authentik, Komodo Core with FerretDB
+and DocumentDB, Pangolin, and OpenBao Server. All profiles can host the
+first three. OpenBao Server requires a Pi or Linux server. The server and
+its PostgreSQL database start from private bootstrap files so the vault
+can start before agents authenticate. Initialization and unsealing must
+be complete before those agents can read KV records.
 
-## References
+[OpenBao Agent](integrations.md#use-openbao-agent-with-docker-compose-and-komodo-core)
+renders local Compose environment files and, on Core hosts, Komodo
+configuration. The controller's OpenBao token stays on the controller.
+[Replicated roles](integrations.md#deploy-replicated-platform-services)
+on Pi and Linux server hosts add dedicated projects for replication,
+quorum, and recovery. A supported NAS can also act as a
+[failover quorum voter](integrations.md#critical-service-failover-quorum).
+A staged standby can have a complete configuration while its services
+remain stopped.
 
-- [Onboardrr scope](https://wiki.kinou.xyz/doc/onboardrr-deploiement-et-configuration-linux-tXxtDtvknG)
-- [Hole installation](https://wiki.kinou.xyz/doc/hole-fresh-install-Klr613xCXb)
-- [Zero installation](https://wiki.kinou.xyz/doc/fresh-install-MMUMEVO0Bv)
-- [NAS Entware installation](https://wiki.kinou.xyz/doc/installation-entware-xCnjanMRaD)
-- [Raspberry Pi OS downloads](https://www.raspberrypi.com/software/operating-systems/)
-- [Ansible installation and control nodes](https://docs.ansible.com/projects/ansible/latest/installation_guide/intro_installation.html)
+For enrolled deployments, [the layout controller](../onboardrr/platform_layout.py)
+maps each host to its local and Komodo-managed projects. Remote checks
+compare manifests to the device's recovery catalog, verify container
+state and preserve existing SQL relays. Database activation, [file
+recovery](zerobyte-restore.md) and [retirement](platform-retirement.md)
+are separate operations with independent checks.
+
+## Checkpoints and recovery
+
+The [run store](../onboardrr/runs.py) allows one unfinished run per device.
+It records the first incomplete step, failure details, completed components,
+and observations of created, reused, or modified resources. A modified
+resource has a backup identifier. Credentials and raw command output stay
+outside the run records.
+
+The checkpoint names preserve existing inventories. On the local path,
+`reconcile` advances `goku-files` without creating a share and checks
+Docker at `linux`. The `komodo-stacks` checkpoint tracks completion of
+the three local baseline groups. NAS runs add `nas-prepare` after SSH.
+Use `run show` to inspect observations and `verify` to check live state.
+
+| Operation | How to resume or recover |
+| --- | --- |
+| Automatic installation | Rerun the same selection. The controller uses recorded checkpoints and checks remote resources before continuing. |
+| [Selected Compose files](compose-recovery.md) | Reapply the same files and deployment mode. A private journal in the host's Compose directory tracks file digests, selected tags, and deployment progress independently of SQLite. |
+| [Critical files](zerobyte-coverage.md) | Check the Zerobyte registration result and coverage for every role. Backup warnings can accompany a successful deployment. Keep separate recovery material for excluded inputs. |
+| [Database backups](integrations.md#synchronize-databases-with-portabase) | Use `portabase-sync` to reconcile supported database sources with the Portabase agent. Verify backup availability separately. |
+| [Retirement](integrations.md#retire-a-linux-device) | Preview the ownership plan. Automatic removal processes the selected registrations, local services, and owned resources. Persistent volumes are retained. Data and archive purges require explicit selections. |

@@ -7,7 +7,7 @@ import shlex
 import subprocess
 from hashlib import sha256
 from pathlib import Path
-from time import monotonic, sleep
+from time import monotonic
 from urllib.parse import urlencode
 
 import yaml
@@ -19,7 +19,6 @@ from .runtime import system_environment
 from .secrets import configured_openbao
 from .stacks import ASSIGNMENT, baseline_address, wait_update
 from .storage import connect, provisioning_lock
-
 
 STATE = Path(__file__).with_name("remote") / "monitoring.py"
 DOZZLE_KEY = "DOZZLE_REMOTE_HOST"
@@ -116,6 +115,30 @@ def compose_scalar(value, mapping):
     return scalar
 
 
+def add_wud_fields(text, environment, fields):
+    if not environment.flow_style or environment.value:
+        return insert_yaml(text, environment, fields)
+    # Retirement leaves an empty mapping after removing the last watcher.
+    start = environment.start_mark.index
+    line = text.rfind("\n", 0, start) + 1
+    prefix = text[line:start].rstrip()
+    if prefix.strip() != "environment:":
+        raise ValueError("Use a block-form WUD service to add monitoring entries.")
+    suffix, _, rest = text[environment.end_mark.index:].partition("\n")
+    indent = " " * (len(prefix) - len(prefix.lstrip()) + 2)
+    return text[:line] + prefix + suffix + "\n" + "".join(indent + field + "\n" for field in fields) + rest
+
+
+def _editable_environment(model, service):
+    # YAML aliases may share any mapping on this path. Change only the selected
+    # service in the expected model so the preservation check catches spillover.
+    services = model["services"]
+    settings = services[service]
+    environment = settings["environment"].copy()
+    model["services"] = {**services, service: {**settings, "environment": environment}}
+    return environment
+
+
 def compose_source(text, request, address_key, components=("wud", "dozzle")):
     def environments(source):
         services = yaml_value(yaml.compose(source, Loader=yaml.SafeLoader), "services")
@@ -155,7 +178,7 @@ def compose_source(text, request, address_key, components=("wud", "dozzle")):
             else:
                 scalar = json.dumps(expected) if wud.flow_style else expected
                 edits.append((node.start_mark.index, node.end_mark.index, scalar))
-            desired["services"]["wud"]["environment"][key] = expected
+            _editable_environment(desired, "wud")[key] = expected
             changed.add("wud")
 
     if "dozzle" in components:
@@ -176,12 +199,12 @@ def compose_source(text, request, address_key, components=("wud", "dozzle")):
             scalar = compose_scalar(value, dozzle)
             if "dozzle" in changed or scalar == value:
                 edits.append((remote.start_mark.index, remote.end_mark.index, scalar))
-        desired["services"]["dozzle"]["environment"][DOZZLE_KEY] = value
+        _editable_environment(desired, "dozzle")[DOZZLE_KEY] = value
 
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
     if additional:
-        text = insert_yaml(text, environments(text)[0], additional)
+        text = add_wud_fields(text, environments(text)[0], additional)
     if yaml.safe_load(text) != desired:
         raise ValueError("Monitoring Compose YAML failed the preservation check.")
     return text, changed
@@ -213,7 +236,7 @@ def retire_compose(text, environment, request, address_key, owned):
         if text[line:node.start_mark.index].strip() != key + ":":
             raise ValueError("The owned WUD setting is not an inline mapping value.")
         edits.append((line, len(text) if end < 0 else end + 1, ""))
-        del model["services"]["wud"]["environment"][key]
+        del _editable_environment(model, "wud")[key]
         changed.add("wud")
     if "wud" in changed and not model["services"]["wud"]["environment"]:
         key_start = text.rfind("\n", 0, wud.start_mark.index - 1)
@@ -237,7 +260,7 @@ def retire_compose(text, environment, request, address_key, owned):
             entries.remove(matches[0])
             value = ",".join(entries)
             edits.append((node.start_mark.index, node.end_mark.index, compose_scalar(value, dozzle)))
-            model["services"]["dozzle"]["environment"][DOZZLE_KEY] = value
+            _editable_environment(model, "dozzle")[DOZZLE_KEY] = value
             changed.add("dozzle")
     for start, end, value in sorted(edits, reverse=True):
         text = text[:start] + value + text[end:]
@@ -269,11 +292,16 @@ class Beszel:
         records = self.service.request(
             "GET", f"{self.records}?{query}", headers=self.headers, operation="read monitoring devices",
         )
-        if records["totalItems"] != len(records["items"]) or len(records["items"]) > 1:
+        items = records.get("items") if isinstance(records, dict) else None
+        if (not isinstance(items, list) or type(records.get("totalItems")) is not int
+                or records["totalItems"] != len(items) or len(items) > 1):
             raise ValueError("Beszel returned ambiguous monitoring devices.")
-        for item in records["items"]:
+        for item in items:
+            if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                    or not re.fullmatch(r"[A-Za-z0-9]+", item["id"]) or not isinstance(item.get("users"), list)):
+                raise ValueError("Beszel returned an invalid monitoring device.")
             if (item.get("name") != name or item.get("host") != address or str(item.get("port")) != str(port)
-                    or self.account not in item.get("users", [])):
+                    or self.account not in item["users"]):
                 raise ValueError("An existing Beszel system conflicts with this device.")
             return item
         return None
@@ -284,7 +312,7 @@ class Beszel:
             data={"name": name, "host": address, "port": str(port), "users": [self.account]},
         )
         current = self.system(name, address, port)
-        if not current or current["id"] != created.get("id"):
+        if not current or not isinstance(created, dict) or current["id"] != created.get("id"):
             raise ValueError("Beszel did not report the enrolled monitoring device.")
         return current["id"]
 
@@ -341,7 +369,7 @@ class Monitoring:
             raise ValueError(result["error"])
         return result
 
-    def run(self, device, *, apply=False, ipv4=None, provision=None, component=None):
+    def run(self, device, *, apply=False, ipv4=None, component=None):
         selected = COMPONENTS if component is None else (component,)
         endpoints = {ENDPOINTS[key] for key in selected}
         compose_components = tuple(key for key in selected if key in ("wud", "dozzle"))
@@ -361,7 +389,8 @@ class Monitoring:
         if component:
             request["components"] = list(selected)
         live = self.hub(request)
-        exists = self.beszel.system(name, address, ports[2]) if includes_beszel else None
+        existing = self.beszel.system(name, address, ports[2]) if includes_beszel else None
+        beszel_id = existing["id"] if existing else None
         environment = config.get("environment") or ""
         desired, changed = (compose_source(original, request, address_key, compose_components)
                             if compose_components else (original, set()))
@@ -377,19 +406,15 @@ class Monitoring:
             live.pop("prometheus_configured", None)
             checks = {key: live[key] for key in (*selected, *sorted(endpoints)) if key != "beszel"}
             if includes_beszel:
-                checks["beszel"] = bool(exists)
+                checks["beszel"] = bool(beszel_id)
             return {"status": "preview", "device": name, "address": address, "endpoints_ready": ready,
                     "checks": checks, "stack_update": bool(updates)}
-        if not ready and provision:
-            provision(address, ports, any(live[key] for key in endpoints))
-            for _ in range(4):
-                live = self.hub(request)
-                ready = all(live[key] for key in endpoints)
-                if ready:
-                    break
-                sleep(2)
         if not ready:
-            raise ValueError("The monitoring hub cannot reach the selected endpoints: " + ", ".join(sorted(endpoints)) + ".")
+            unreachable = ", ".join(sorted(key for key in endpoints if not live[key]))
+            raise ValueError(
+                f"The monitoring hub cannot reach: {unreachable}. "
+                "Deploy the local baseline with the required Docker proxy or monitoring agents and retry."
+            )
         identifier = stack["_id"]["$oid"]
         registration = None
         if self.database is not None:
@@ -404,6 +429,9 @@ class Monitoring:
                     raise ValueError("The monitoring settings differ from the recorded enrollment.")
                 registration["ports"] = [new if new is not None else old for old, new in zip(recorded_ports, ports)]
                 if includes_beszel:
+                    recorded_id = registration["owned"].get("beszel")
+                    if recorded_id and beszel_id and recorded_id != beszel_id:
+                        raise ValueError("The Beszel system was replaced after enrollment.")
                     registration["scope"] = scope
             else:
                 registration = {"scope": scope, "address": address, "ports": list(ports), "owned": {}}
@@ -433,20 +461,21 @@ class Monitoring:
         if deploy:
             update = self.komodo._request("/execute", "DeployStack", {"stack": identifier, "services": deploy})
             wait_update(self.komodo, update, monotonic() + 180)
-        if includes_beszel and not exists:
+        if includes_beszel and not beszel_id:
             beszel_id = self.beszel.enroll(name, address, ports[2])
             if registration:
                 registration["owned"]["beszel"] = beszel_id
                 self.save(device, registration)
-        if registration and "prometheus" in selected and not live["prometheus"]:
-            # An existing job on disk may simply need a reload. Only claim a new job.
-            if live.get("prometheus_configured") is False:
-                registration["owned"]["prometheus"] = True
-                self.save(device, registration)
+        # An existing job on disk may simply need a reload. Only claim a new job.
+        if (registration and "prometheus" in selected and not live["prometheus"]
+                and live.get("prometheus_configured") is False):
+            registration["owned"]["prometheus"] = True
+            self.save(device, registration)
         live = self.hub(request, apply="prometheus" in selected and not live["prometheus"])
         checks = {key: live[key] for key in (*selected, *sorted(endpoints)) if key != "beszel"}
         if includes_beszel:
-            checks["beszel"] = bool(self.beszel.system(name, address, ports[2]))
+            current = self.beszel.system(name, address, ports[2])
+            checks["beszel"] = bool(current and current["id"] == beszel_id)
         if not all(checks.values()):
             raise ValueError("Monitoring enrollment is incomplete. Review the preview and retry.")
         return {"status": "enrolled", "device": name, "address": address, "checks": checks}
@@ -537,7 +566,7 @@ def configured_monitoring(komodo, database, *, retire=False, adopt=False):
     if not host:
         return None
 
-    def enroll(device, *, apply=False, ipv4=None, provision=None, registration=None, component=None):
+    def enroll(device, *, apply=False, ipv4=None, registration=None, component=None):
         with provisioning_lock(database, "monitoring-hub"):
             beszel = None
             if component in (None, "beszel"):
@@ -545,7 +574,7 @@ def configured_monitoring(komodo, database, *, retire=False, adopt=False):
                 if not bao:
                     raise ValueError("Configure OpenBao to supply the Beszel monitoring account.")
                 account, _ = bao.fields_with_version(
-                    "deployments/monitoring", "beszel_identity", "beszel_password", "beszel_agent_key",
+                    "deployments/monitoring", "beszel_identity", "beszel_password",
                 )
                 identity = account.get("beszel_identity")
                 if not isinstance(identity, str) or not identity:
@@ -558,7 +587,9 @@ def configured_monitoring(komodo, database, *, retire=False, adopt=False):
                 beszel = Beszel(os.environ.get("ONBOARDRR_BESZEL_URL", ""), identity, password)
             monitoring = Monitoring(komodo, host, os.environ.get("ONBOARDRR_MONITORING_STACK", "zero-monitoring"),
                                     beszel, database)
-            if retire:
+            try:
+                if not retire:
+                    return monitoring.run(device, apply=apply, ipv4=ipv4, component=component)
                 if monitoring_registration(database, device["id"]) != registration:
                     raise ValueError("Monitoring ownership changed concurrently. Retry retirement.")
                 if adopt:
@@ -569,21 +600,6 @@ def configured_monitoring(komodo, database, *, retire=False, adopt=False):
                         adopted["owned"].update(registration["owned"])
                     registration = adopted
                 return monitoring.retire(device, registration, component=component) if registration else {"status": "absent"}
-            def provision_nas(address, ports, existing_endpoints):
-                from .nas_monitoring import compose_payload
-
-                key = None
-                if component in (None, "beszel"):
-                    key = account.get("beszel_agent_key")
-                    if key is None:
-                        key, = configured_openbao(mount="services").read("beszel/AGENT_KEY", "value")
-                    if not isinstance(key, str):
-                        raise ValueError("Configure the Beszel agent key in OpenBao.")
-                provision(compose_payload(address, ports, key, component=component), existing_endpoints)
-
-            try:
-                return monitoring.run(device, apply=apply, ipv4=ipv4,
-                                      provision=provision_nas if provision else None, component=component)
             except yaml.YAMLError:
                 raise ValueError("The monitoring stack contains invalid YAML.") from None
 

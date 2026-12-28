@@ -5,10 +5,9 @@ import os
 from dataclasses import dataclass
 
 from .http_json import HttpStatusError
-from .inventory import Inventory, NAS_PROFILE, normalize_host
+from .inventory import NAS_PROFILE, Inventory, normalize_host
 from .secrets import configured_openbao
 from .storage import connect, provisioning_lock
-
 
 STORAGE_IP = "storage/IP"
 LOGGER = logging.getLogger(__name__)

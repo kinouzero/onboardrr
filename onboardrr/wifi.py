@@ -1,16 +1,15 @@
 """Build and apply a persistent NetworkManager Wi-Fi profile."""
 
+import re
 from base64 import b64encode
 from contextlib import nullcontext
 from hashlib import pbkdf2_hmac, sha256
 from ipaddress import IPv4Address
-import re
 from uuid import NAMESPACE_URL, uuid5
 
 from .linux import run_playbook, run_ssh_probe
 from .secrets import publish_host_ipv4
 from .storage import device_lock
-
 
 WIFI_INTERFACE = re.compile(r"[a-zA-Z0-9_.-]{1,15}")
 RAW_PSK = re.compile(r"[0-9a-fA-F]{64}")

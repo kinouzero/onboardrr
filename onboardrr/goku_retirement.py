@@ -16,7 +16,6 @@ from .retirement import ensure_stacks_detached, retirement_plan, set_initial_sta
 from .runs import ResourceKind
 from .storage import device_lock
 
-
 DATA_ROOT = "/share/docker/komodo/data"
 
 
@@ -28,21 +27,31 @@ def check_host_mounts(device, known_hosts, public_key, mounts, *, include_compos
         request = json.dumps({"mounts": mounts, "mount_check_only": True,
                               "include_compose": include_compose}).encode()
         response = json.loads(ssh.script(client, "verify.py", request, timeout=60))
+    if not isinstance(response, dict) or not isinstance(response.get("detached"), dict):
+        return False
     if include_compose:
-        compose = PurePosixPath(response.get("compose_mount", ""))
+        if not isinstance(response.get("compose_mount"), str):
+            return False
+        compose = PurePosixPath(response["compose_mount"])
         if not compose.is_absolute() or compose.parts[-2:] != (".docker", "compose") or ".." in compose.parts:
             return False
         mounts = [*mounts, str(compose)]
-    return response.get("detached") == dict.fromkeys(mounts, True)
+    detached = response["detached"]
+    return detached.keys() == set(mounts) and all(value is True for value in detached.values())
 
 
 def mount_points():
     if sys.platform.startswith("linux"):
-        mounts = Path("/proc/self/mountinfo").read_text().splitlines()
-        return {
-            Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), line.split()[4]))
-            for line in mounts
-        }
+        paths = set()
+        for line in Path("/proc/self/mountinfo").read_text().splitlines():
+            fields, _, filesystem = line.partition(" - ")
+            columns = fields.split()
+            if len(columns) < 6 or len(filesystem.split()) < 3 or not columns[4].startswith("/"):
+                raise ValueError("Could not verify the Linux mount table.")
+            paths.add(Path(re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), columns[4])))
+        if Path("/") not in paths:
+            raise ValueError("Could not verify the Linux mount table.")
+        return paths
     if sys.platform == "darwin":
         return darwin_mount_points()
     raise ValueError("This controller cannot verify filesystem mount boundaries.")
@@ -103,23 +112,29 @@ def purge_directory(root, name):
         os.close(descriptor)
 
 
+def _file_identity(metadata):
+    return metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns
+
+
 def recorded_file(directory_fd, filename, expected):
+    def open_relative(path, flags):
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+
     try:
-        descriptor = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+        with open(filename, "rb", opener=open_relative) as stream:
+            metadata = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
+                    or metadata.st_dev != os.fstat(directory_fd).st_dev or not 0 < metadata.st_size <= 1048576):
+                return "changed", None
+            if sha256(stream.read(1048577)).hexdigest() != expected:
+                return "changed", None
     except FileNotFoundError:
         return "absent", None
     except OSError as error:
-        if error.errno == errno.ELOOP:
+        if error.errno in {errno.ELOOP, errno.EISDIR}:
             return "changed", None
         raise
-    with os.fdopen(descriptor, "rb") as stream:
-        metadata = os.fstat(stream.fileno())
-        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1
-                or metadata.st_dev != os.fstat(directory_fd).st_dev or not 0 < metadata.st_size <= 1048576):
-            return "changed", None
-        if sha256(stream.read(1048577)).hexdigest() != expected:
-            return "changed", None
-    return "eligible", (metadata.st_dev, metadata.st_ino, metadata.st_ctime_ns)
+    return "eligible", _file_identity(metadata)
 
 
 def retire_goku_files(database, device, komodo, *, compose_root, known_hosts, public_key, apply):
@@ -172,9 +187,13 @@ def retire_goku_files(database, device, komodo, *, compose_root, known_hosts, pu
                 opened = os.fstat(directory_fd)
                 if (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
                     raise ValueError("The Goku staging directory changed during retirement.")
+                # Remote checks can take time. Revalidate the whole set before the first removal.
                 for item, filename, identity in eligible:
                     status, observed = recorded_file(directory_fd, filename, item["content_sha256"])
                     if status != "eligible" or observed != identity:
+                        raise ValueError("A Goku deployment file changed during retirement.")
+                for item, filename, identity in eligible:
+                    if _file_identity(os.stat(filename, dir_fd=directory_fd, follow_symlinks=False)) != identity:
                         raise ValueError("A Goku deployment file changed during retirement.")
                     os.unlink(filename, dir_fd=directory_fd)
                     item["status"] = "removed"
@@ -207,6 +226,12 @@ def purge_goku(database, device, komodo, pangolin, *, roots, known_hosts, public
         mounts = [item["reference"] for item in actions if item["kind"] == ResourceKind.MOUNT]
         if not mounts or not check_host_mounts(device, known_hosts, public_key, mounts):
             raise ValueError("Remove the host's recorded mounts and their fstab entries before purging Goku data.")
+
+        if len(expected) == 2:
+            expected = {reference: root.resolve(strict=True) for reference, root in expected.items()}
+            first, second = expected.values()
+            if first.samefile(second) or first.is_relative_to(second / name) or second.is_relative_to(first / name):
+                raise ValueError("The selected Goku shares overlap at the device directory.")
 
         for item in candidates:
             directory = PurePosixPath(item["reference"])

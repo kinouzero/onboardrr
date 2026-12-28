@@ -1,0 +1,156 @@
+name: onboard
+
+services:
+  rustfs:
+    image: rustfs/rustfs:1.0.6
+    environment:
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ACCESS_KEY: ${ONBOARD_S3_ACCESS_KEY:?Set the recovery S3 access key}
+      RUSTFS_SECRET_KEY: ${ONBOARD_S3_SECRET_KEY:?Set the recovery S3 secret key}
+      RUSTFS_REGION: ${ONBOARD_S3_REGION:-us-east-1}
+      RUSTFS_CONSOLE_ENABLE: "true"
+      RUSTFS_IDENTITY_OPENID_ENABLE: "false"
+    volumes:
+      - type: bind
+        source: ${ONBOARD_RUSTFS_DATA_DIR:?Set the path to the RustFS recovery data directory}
+        target: /data
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:9000/health/ready"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  portabase-db:
+    image: postgres:19.0-alpine3.24
+    environment:
+      POSTGRES_DB: portabase
+      POSTGRES_USER: portabase
+      POSTGRES_PASSWORD: ${ONBOARD_PORTABASE_DB_PASSWORD:?Set a URL-safe recovery database password}
+    volumes:
+      - portabase-db-pg19:/var/lib/postgresql
+    healthcheck:
+      test: [CMD, pg_isready, -U, portabase, -d, portabase]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+
+  portabase:
+    image: portabase/portabase:1.36.3
+    environment:
+      PROJECT_NAME: Onboard Recovery
+      PROJECT_URL: ${ONBOARD_PORTABASE_URL:-http://localhost:18887}
+      PROJECT_SECRET: ${ONBOARD_PORTABASE_PROJECT_SECRET:?Set the Portabase project secret}
+      AUTH_DEFAULT_USER: ${ONBOARD_PORTABASE_ADMIN_EMAIL:-}
+      AUTH_DEFAULT_PASSWORD: ${ONBOARD_PORTABASE_ADMIN_PASSWORD:-}
+      AUTH_SIGNUP_ENABLED: "false"
+      DATABASE_URL: "postgresql://portabase:${ONBOARD_PORTABASE_DB_PASSWORD:?Set a URL-safe recovery database password}@portabase-db:5432/portabase?schema=public"
+    volumes:
+      - portabase-private:/data/private
+    depends_on:
+      portabase-db:
+        condition: service_healthy
+      rustfs:
+        condition: service_healthy
+    healthcheck:
+      test: [CMD, curl, -fsS, "http://127.0.0.1:3000/api/health"]
+      interval: 5s
+      timeout: 5s
+      start_period: 30s
+      retries: 20
+
+  portabase-agent:
+    image: portabase/agent:1.28.0
+    profiles: [agent]
+    environment:
+      EDGE_KEY: ${ONBOARD_PORTABASE_EDGE_KEY:-}
+      LOG: info
+    volumes:
+      - portabase-agent:/config
+      - type: bind
+        source: ${ONBOARD_RESTORE_DIR:?Set an existing staging directory for restored files}
+        target: /restore
+        bind:
+          create_host_path: false
+    depends_on:
+      portabase:
+        condition: service_healthy
+
+  zerobyte:
+    image: ghcr.io/nicotsx/zerobyte:v0.44.2
+    environment:
+      BASE_URL: ${ONBOARD_ZEROBYTE_URL:-http://localhost:14096}
+      TRUSTED_ORIGINS: ${ONBOARD_ZEROBYTE_URL:-http://localhost:14096}
+      APP_SECRET: ${ONBOARD_ZEROBYTE_APP_SECRET:?Set the Zerobyte application secret}
+    volumes:
+      - zerobyte:/var/lib/zerobyte
+      - type: bind
+        source: ${ONBOARD_RESTORE_DIR:?Set an existing staging directory for restored files}
+        target: /restore
+        bind:
+          create_host_path: false
+    depends_on:
+      rustfs:
+        condition: service_healthy
+
+  restic:
+    image: ghcr.io/nicotsx/zerobyte:v0.44.2
+    profiles: [restic]
+    entrypoint: [restic, -o, s3.bucket-lookup=path]
+    command: [snapshots]
+    environment:
+      RESTIC_REPOSITORY: "s3:http://rustfs:9000/${ONBOARD_RESTIC_BUCKET:-zerobyte}"
+      RESTIC_PASSWORD_FILE: /run/secrets/restic-password
+      RESTIC_CACHE_DIR: /tmp/restic-cache
+      AWS_ACCESS_KEY_ID: ${ONBOARD_S3_ACCESS_KEY:?Set the recovery S3 access key}
+      AWS_SECRET_ACCESS_KEY: ${ONBOARD_S3_SECRET_KEY:?Set the recovery S3 secret key}
+      AWS_DEFAULT_REGION: ${ONBOARD_S3_REGION:-us-east-1}
+    secrets: [restic-password]
+    volumes:
+      - type: bind
+        source: ${ONBOARD_RESTORE_DIR:?Set an existing staging directory for restored files}
+        target: /restore
+        bind:
+          create_host_path: false
+    depends_on:
+      rustfs:
+        condition: service_healthy
+
+  access:
+    image: haproxy:3.2-alpine@sha256:bb2466c8ee98fe8cab9f4db6c8984d0741bd0f560bada697ff0d3c1add31b535
+    configs:
+      - source: access-proxy
+        target: /usr/local/etc/haproxy/haproxy.cfg
+    ports:
+      - "127.0.0.1:${ONBOARD_S3_PORT:-19000}:9000"
+      - "127.0.0.1:${ONBOARD_RUSTFS_CONSOLE_PORT:-19001}:9001"
+      - "127.0.0.1:${ONBOARD_PORTABASE_PORT:-18887}:8080"
+      - "127.0.0.1:${ONBOARD_ZEROBYTE_PORT:-14096}:4096"
+    networks: [default, access]
+    depends_on:
+      rustfs:
+        condition: service_healthy
+      portabase:
+        condition: service_healthy
+      zerobyte:
+        condition: service_started
+
+networks:
+  default:
+    internal: true
+  access:
+
+volumes:
+  portabase-db-pg19:
+  portabase-private:
+  portabase-agent:
+  zerobyte:
+
+secrets:
+  restic-password:
+    file: ${ONBOARD_RESTIC_PASSWORD_FILE:-./secrets/restic-password}
+
+configs:
+  access-proxy:
+    file: ./haproxy.cfg

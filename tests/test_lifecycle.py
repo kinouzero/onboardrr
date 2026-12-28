@@ -1,14 +1,30 @@
+import json
 import sys
 import unittest
+from contextlib import nullcontext
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from onboardrr.goku_retirement import DATA_ROOT, mount_points, purge_goku
+from onboardrr.glances import save_registration
+from onboardrr.goku_retirement import (
+    DATA_ROOT,
+    mount_points,
+    purge_goku,
+    retire_goku_files,
+)
 from onboardrr.http_json import HttpStatusError
-from onboardrr.inventory import Inventory, PROFILE
-from onboardrr.retirement import retire_baseline, retire_komodo_registration, retire_komodo_server, retirement_plan
-from onboardrr.runs import Ownership, Resource, ResourceKind, RunStore
+from onboardrr.inventory import NAS_PROFILE, PROFILE, Inventory
+from onboardrr.monitoring import save_monitoring_registration
+from onboardrr.periphery import COMPOSE
+from onboardrr.retirement import (
+    retire_baseline,
+    retire_komodo_registration,
+    retire_komodo_server,
+    retirement_plan,
+)
+from onboardrr.runs import NAS_STEPS, Ownership, Resource, ResourceKind, RunStore
 from onboardrr.verification import verify_run
 
 
@@ -61,6 +77,63 @@ class LifecycleTest(unittest.TestCase):
     def stack_list(self, state="running"):
         return [{"id": identifier, "name": f"lab-{kind}", "info": {"server_id": self.server, "state": state}}
                 for kind, identifier in self.stacks.items()]
+
+    def test_transferred_komodo_stacks_are_never_destroyed_during_host_retirement(self):
+        komodo = Mock()
+        self.runs.retire_komodo_stacks(self.device["id"], self.stacks.values())
+        report = retire_baseline(self.database, self.device, komodo)
+        kinds = {item["kind"] for item in report["actions"]}
+        self.assertNotIn(ResourceKind.KOMODO_STACK, kinds)
+        self.assertIn(ResourceKind.KOMODO_SERVER, kinds)
+        self.assertIn(ResourceKind.PANGOLIN_SITE, kinds)
+        komodo._request.assert_not_called()
+        self.assertEqual(self.runs.latest("lab")["next_step"], "verify")
+
+    def test_local_nas_baseline_requires_its_agent_storage_and_every_monitoring_service(self):
+        nas = Inventory(self.database).add("nas", "nas.local", "operator", 22, NAS_PROFILE)
+        run_id = self.runs.open("nas")["id"]
+        for step in NAS_STEPS:
+            if step == "verify":
+                break
+            if step == "komodo-registration":
+                self.runs.record_resource(run_id, step, Resource(ResourceKind.KOMODO_SERVER, self.server, Ownership.REUSED))
+            if step == "pangolin":
+                self.runs.record_resource(run_id, step, Resource(ResourceKind.PANGOLIN_SITE, "9", Ownership.CREATED))
+            self.runs.complete_step(run_id, step)
+        for component in ("docker-proxy", "monitoring-agents", "newt", "openbao-agent"):
+            self.runs.complete_component(run_id, component)
+
+        komodo, pangolin = Mock(), Mock()
+        komodo._request.return_value = [{"id": self.server, "name": "nas", "info": {"state": "Ok"}}]
+        pangolin.site.return_value = {"siteId": 9, "niceId": "nas", "type": "newt", "online": True}
+        baseline = dict.fromkeys(("docker-api", "newt", "node-exporter", "beszel-agent"), True)
+        host = {"docker": "27.1.0", "compose": "2.3.4", "mounts": {}, "periphery_local": False,
+                "projects": {"baseline": True}, "baseline": baseline}
+        options = {"known_hosts": "known", "public_key_path": "lab.pub", "apply": True}
+        with (patch("onboardrr.ssh.load_public_key"), patch("onboardrr.ssh.agent_identity"),
+              patch("onboardrr.ssh.connect"), patch("onboardrr.ssh.script") as remote):
+            remote.return_value = json.dumps(host)
+            failed = verify_run(nas, self.runs, komodo, pangolin, **options)
+            self.assertEqual(self.runs.show(run_id)["next_step"], "verify")
+            self.assertEqual({name for name, ok in failed["checks"].items() if not ok},
+                             {"openbao-agent", "periphery-storage", "containers:monitoring"})
+            self.assertTrue(remote.call_args.kwargs["entware"])
+            self.assertEqual(json.loads(remote.call_args.args[2])["projects"], ["baseline", "secrets"])
+
+            baseline.update({"beszel-proxy": True, "openbao-agent-compose": True})
+            remote.return_value = json.dumps({**host, "periphery_local": True})
+            with patch.dict("os.environ", {"ONBOARDRR_MONITORING_HOST": "hub.local"}):
+                missing = verify_run(nas, self.runs, komodo, pangolin, **options)
+                self.assertEqual({name for name, ok in missing["checks"].items() if not ok},
+                                 {"containers:monitoring"})
+            with patch.dict("os.environ", {"ONBOARDRR_MONITORING_HOST": "nas.local"}):
+                preview = verify_run(nas, self.runs, komodo, pangolin, **{**options, "apply": False})
+                self.assertEqual(preview["status"], "ready")
+            baseline["glances-agent"] = True
+            remote.return_value = json.dumps({**host, "periphery_local": True})
+            self.assertEqual(verify_run(nas, self.runs, komodo, pangolin, **options)["status"], "ready")
+            self.assertEqual(self.runs.show(run_id)["status"], "completed")
+        self.assertEqual({call.args[1] for call in komodo._request.call_args_list}, {"ListServers"})
 
     @patch("onboardrr.verification.host_snapshot")
     def test_verification_keeps_failed_checkpoint_and_resumes_after_ssh_recovers(self, host):
@@ -209,6 +282,40 @@ class LifecycleTest(unittest.TestCase):
         self.assertEqual(server["reason"], "komodo-server-has-dependencies")
         self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
 
+    def test_retirement_does_not_detach_shared_routes_or_unregister_a_server_with_onboarding_keys(self):
+        self.record("verify", ResourceKind.PACKAGE, "docker-ce")
+        site = Mock(organization="org")
+        site.retire_site.return_value = "removed"
+        komodo = Mock()
+        komodo._request.side_effect = [
+            self.server_list("Disabled"), [], [], [],
+            [{"id": "cloud"}, {"id": "another-host"}],
+            {"config": {"type": "Aws"}},
+            {"config": {"type": "Server", "params": {"server_id": "other"}}},
+            [{"onboarded": [self.server]}],
+        ]
+        result = retire_baseline(self.database, self.device, komodo, pangolin=site, remove_stacks=False,
+                                 unregister_server=True)
+        actions = {item["kind"]: item for item in result["actions"]}
+        self.assertEqual(actions["package"]["action"], "review-package-use")
+        self.assertEqual(actions["package"]["status"], "pending")
+        self.assertEqual(actions["komodo-server"]["reason"], "komodo-server-has-dependencies")
+        self.assertEqual(actions["pangolin-site"]["status"], "removed")
+        site.retire_site.assert_called_once_with("lab", "9", detach_private_routes=False, owned_routes=None)
+        self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+
+    def test_unregister_rejects_repurposed_servers_before_checking_or_deleting_secrets(self):
+        server, = self.server_list("Disabled")
+        for change in ({"template": True}, {"name": "other"}):
+            komodo, bao = Mock(), Mock()
+            komodo._request.return_value = [{**server, **change}]
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "no longer matches"):
+                retire_komodo_registration(self.database, self.device, komodo, apply=True, bao=bao)
+            komodo._request.assert_called_once_with("/read", "ListServers", {"limit": 0})
+            bao.secret_metadata.assert_not_called()
+            bao.delete_secret.assert_not_called()
+            self.assertEqual(self.runs.show(self.run_id)["next_step"], "verify")
+
     def test_unregister_removes_recorded_offline_server_only_once(self):
         komodo = Mock()
         komodo._request.side_effect = [
@@ -299,7 +406,7 @@ class LifecycleTest(unittest.TestCase):
         komodo._request.return_value = []
         pangolin.site.return_value = None
         pangolin.site_by_id.return_value = None
-        args = dict(roots={DATA_ROOT: root}, known_hosts=None, public_key=None)
+        args = {"roots": {DATA_ROOT: root}, "known_hosts": None, "public_key": None}
 
         detached.return_value = False
         with self.assertRaisesRegex(ValueError, "recorded mounts"):
@@ -313,3 +420,243 @@ class LifecycleTest(unittest.TestCase):
         for result, status in ((first, "removed"), (repeated, "absent")):
             entry = next(item for item in result["actions"] if item["kind"] == "goku-directory")
             self.assertEqual(entry["status"], status)
+
+    def test_purge_protects_stacks_on_a_reregistered_server_with_different_casing(self):
+        komodo, pangolin = Mock(), Mock()
+        replacement = "a" * 24
+        komodo._request.side_effect = [
+            [{"id": replacement, "name": "Lab"}],
+            [{"id": "b" * 24, "info": {"server_id": replacement}}],
+        ]
+        pangolin.site.return_value = pangolin.site_by_id.return_value = None
+        with patch("onboardrr.goku_retirement.check_host_mounts", return_value=True) as inspect:
+            with self.assertRaisesRegex(ValueError, "Komodo stacks"):
+                purge_goku(self.database, self.device, komodo, pangolin,
+                           roots={DATA_ROOT: self.database.parent}, known_hosts=None, public_key=None)
+            inspect.assert_not_called()
+        self.assertTrue(self.data_file.exists())
+
+    def test_retirement_defers_stacks_with_an_unknown_state_until_komodo_confirms_shutdown(self):
+        komodo = Mock()
+        for state in ("unknown", None):
+            stack = self.stack_list(state)[0]
+            with self.subTest(state=state):
+                komodo._request.side_effect = [self.server_list(), [stack], {"config": {"project_name": "docker"}}]
+                result = retire_baseline(self.database, self.device, komodo)
+                action = next(item for item in result["actions"] if item["reference"] == stack["id"])
+                self.assertEqual(action["reason"], "stack-state-unavailable")
+        self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+
+    def test_retirement_rechecks_stack_identity_and_state_before_deletion(self):
+        stack = self.stack_list("down")[0]
+        komodo = Mock()
+
+        def retire(current, *more):
+            komodo._request.side_effect = [
+                self.server_list(), [stack], {"config": {"project_name": stack["name"]}}, current, *more,
+            ]
+            report = retire_baseline(self.database, self.device, komodo)
+            return next(item for item in report["actions"] if item["reference"] == stack["id"])
+
+        self.assertEqual(retire([])["status"], "absent")
+        self.assertEqual(retire(self.stack_list("running"))["reason"], "stack-still-present")
+        self.assertEqual(retire(self.stack_list(None))["reason"], "stack-still-present")
+        with self.assertRaisesRegex(ValueError, "changed during retirement"):
+            retire([{**stack, "template": True}])
+        with self.assertRaisesRegex(ValueError, "changed during retirement"):
+            retire([{**stack, "info": {**stack["info"], "swarm_id": "other"}}], {"_id": {"$oid": stack["id"]}})
+        self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+        for receipt in (None, {"_id": None}, {"_id": {"$oid": self.server}}):
+            with self.subTest(receipt=receipt), self.assertRaisesRegex(ValueError, "expected stack"):
+                retire([stack], receipt)
+
+    def test_retirement_refuses_ambiguous_projects_before_destroying_any_stack(self):
+        komodo = Mock()
+        stacks = self.stack_list()
+        for changed, expected in (({"name": "unrelated"}, "baseline"), ({"template": True}, "baseline"),
+                                  ({}, "project names")):
+            with self.subTest(changed=changed), self.assertRaisesRegex(ValueError, expected):
+                komodo._request.side_effect = [
+                    self.server_list(), [stacks[0], {**stacks[-1], **changed}],
+                    {"config": {"project_name": "docker"}}, {"config": {}},
+                ]
+                retire_baseline(self.database, self.device, komodo)
+        self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+
+    def test_retirement_rejects_stacks_on_a_server_converted_to_a_template(self):
+        komodo = Mock()
+        server, = self.server_list()
+        stack = self.stack_list("down")[0]
+        komodo._request.side_effect = [
+            [{**server, "template": True}], [stack], {"config": {"project_name": "docker"}},
+            [stack], {"_id": {"$oid": stack["id"]}},
+        ]
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            retire_baseline(self.database, self.device, komodo)
+        self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+
+    def test_site_retirement_scopes_owned_routes_and_waits_for_preserved_stacks(self):
+        site = Mock(organization="org")
+        selected = "org/9/10/192.0.2.1"
+        for reference in (selected, "other/9/10/192.0.2.1", "org/99/10/192.0.2.1", "org/9/11/192.0.2.2"):
+            owner = Ownership.REUSED if reference.endswith(".2") else Ownership.CREATED
+            self.record("verify", ResourceKind.PANGOLIN_PRIVATE_ROUTE, reference, owner)
+        komodo = Mock()
+        komodo._request.return_value = []
+
+        def retire(**options):
+            result = retire_baseline(self.database, self.device, komodo, pangolin=site, **options)
+            return next(entry for entry in result["actions"] if entry["kind"] == "pangolin-site")
+
+        self.assertEqual(retire()["reason"], "komodo-stacks-pending")
+        site.retire_site.assert_not_called()
+        site.retire_site.side_effect = ["site-online", "removed", "absent"]
+        options = {"remove_stacks": False, "detach_private_routes": True, "delete_owned_private_route": True}
+        self.assertEqual(retire(**options)["reason"], "site-online")
+        self.assertEqual(retire(**options)["status"], "removed")
+        self.assertEqual(retire(**options)["status"], "absent")
+        for call in site.retire_site.call_args_list:
+            self.assertEqual(call.args, ("lab", "9"))
+            self.assertEqual(set(call.kwargs["owned_routes"]), {selected})
+
+    def test_unregister_rechecks_replacements_and_new_dependencies_before_deleting(self):
+        servers = self.server_list("Disabled")
+        other = [{"id": "a" * 24, "name": "Lab"}]
+        for first, second, stacks, reason in (
+            (other, [], [], "confirm ownership"),
+            (servers, other, [], "changed during retirement"),
+            (servers, servers, self.stack_list(), "has-dependencies"),
+        ):
+            with self.subTest(reason=reason):
+                komodo, bao = Mock(), Mock()
+                komodo._request.side_effect = [first, [], [], [], [], [], second, stacks]
+                report = retire_komodo_registration(self.database, self.device, komodo, apply=True, bao=bao)
+                self.assertIn(reason, report["blockers"][0])
+                self.assertTrue(all(call.args[0] == "/read" for call in komodo._request.call_args_list))
+                bao.delete_secret.assert_not_called()
+                self.assertEqual(self.runs.show(self.run_id)["next_step"], "verify")
+
+    def test_unregister_keeps_passkey_if_server_removal_cannot_be_confirmed(self):
+        komodo, bao = Mock(), Mock()
+        servers = self.server_list("Disabled")
+        preflight = [servers, [], [], [], [], []] * 2
+        for response, error in (({}, "expected server"), ({"_id": None}, "expected server"),
+                                ({"_id": {"$oid": self.server}}, "still registered")):
+            with self.subTest(response=response), self.assertRaisesRegex(ValueError, error):
+                komodo._request.side_effect = [*preflight, response, servers]
+                retire_komodo_registration(self.database, self.device, komodo, apply=True, bao=bao)
+            bao.delete_secret.assert_not_called()
+
+    def test_unregister_distinguishes_forbidden_metadata_from_an_absent_secret(self):
+        komodo, bao = Mock(), Mock()
+        komodo._request.return_value = []
+        bao.secret_metadata.side_effect = HttpStatusError("OpenBao", "KV metadata read", 403)
+        with self.assertRaises(HttpStatusError):
+            retire_komodo_registration(self.database, self.device, komodo, apply=True, bao=bao)
+        bao.delete_secret.assert_not_called()
+        bao.secret_metadata.side_effect = None
+        with self.assertRaisesRegex(ValueError, "did not confirm removal"):
+            retire_komodo_registration(self.database, self.device, komodo, apply=True, bao=bao)
+        bao.delete_secret.assert_called_once_with("deployments/periphery/lab")
+
+    def test_retiring_goku_files_rechecks_device_and_file_identity_after_remote_probes(self):
+        target = self.database.parent.resolve() / "compose"
+        folder = target / "lab"
+        folder.mkdir(parents=True)
+        manifest = folder / COMPOSE
+        content = b"services: {}\n"
+        manifest.write_bytes(content)
+        self.runs.record_resource(self.run_id, "verify", Resource(
+            ResourceKind.GOKU_FILE, f"/share/compose/lab/{COMPOSE}", Ownership.CREATED,
+            content_sha256=sha256(content).hexdigest(),
+        ))
+        komodo = Mock()
+        komodo._request.return_value = []
+
+        def retire():
+            return retire_goku_files(self.database, self.device, komodo, compose_root=target,
+                                     known_hosts=None, public_key="fixture.pub", apply=True)["files"][0]["status"]
+
+        def reply(compose, **changes):
+            paths = [self.cifs, self.nfs, f"{DATA_ROOT}/lab", compose]
+            return json.dumps({"compose_mount": compose, "detached": {**dict.fromkeys(paths, True), **changes}})
+
+        with (
+            patch("onboardrr.ssh.load_public_key"),
+            patch("onboardrr.ssh.agent_identity", return_value=nullcontext()),
+            patch("onboardrr.ssh.connect", return_value=nullcontext()),
+            patch("onboardrr.ssh.script") as probe,
+        ):
+            with (
+                patch("onboardrr.goku_retirement.mount_points", return_value={folder / "mounted"}),
+                self.assertRaisesRegex(ValueError, "filesystem mount"),
+            ):
+                retire()
+            komodo._request.assert_not_called()
+            for response in (reply("/home/../.docker/compose"), reply(self.cifs, **{self.nfs: False})):
+                probe.return_value = response
+                with self.assertRaisesRegex(ValueError, "fstab entries"):
+                    retire()
+                self.assertEqual(manifest.read_bytes(), content)
+
+            def replace_file(*args, **kwargs):
+                manifest.rename(folder / "original")
+                manifest.write_bytes(content)
+                return reply(self.cifs)
+
+            def replace_directory(*args, **kwargs):
+                folder.rename(target / "original")
+                folder.mkdir()
+                manifest.write_bytes(content)
+                return reply(self.cifs)
+
+            for replacement, message in ((replace_file, "file changed"), (replace_directory, "directory changed")):
+                probe.side_effect = replacement
+                with self.assertRaisesRegex(ValueError, message):
+                    retire()
+                self.assertEqual(manifest.read_bytes(), content)
+            folder.rename(target / "replacement")
+            self.assertEqual(retire(), "absent")
+
+    def test_purge_protects_active_sites_mounts_and_reused_descendants(self):
+        komodo, site = Mock(), Mock()
+        komodo._request.return_value = []
+        site.site.return_value = None
+        site.site_by_id.return_value = {"id": "9"}
+
+        def purge():
+            return purge_goku(self.database, self.device, komodo, site, roots={DATA_ROOT: self.database.parent},
+                              known_hosts=None, public_key=None)
+
+        with patch("onboardrr.goku_retirement.check_host_mounts", return_value=True) as inspect:
+            with self.assertRaisesRegex(ValueError, "Pangolin site"):
+                purge()
+            inspect.assert_not_called()
+            site.site_by_id.return_value = None
+            with (
+                patch("onboardrr.goku_retirement.mount_points", return_value={Path(self.nfs).resolve() / "data"}),
+                self.assertRaisesRegex(ValueError, "active filesystem mount"),
+            ):
+                purge()
+            self.record("verify", ResourceKind.GOKU_FILE, f"{DATA_ROOT}/lab/persisted.txt", Ownership.REUSED)
+            report = purge()
+        entry = next(item for item in report["actions"] if item["kind"] == "goku-directory")
+        self.assertEqual(entry["reason"], "contains-preserved-resource")
+        self.assertTrue(self.data_file.exists())
+
+    def test_retirement_keeps_monitoring_pending_when_hub_is_missing_or_deselected(self):
+        save_monitoring_registration(self.database, self.device["id"], {"owned": ["wud"]})
+        save_registration(self.database, self.device["id"], {"agent": "glances-agent"})
+        komodo = Mock()
+        with patch("onboardrr.glances.reconcile_glances", return_value={"status": "removed"}) as glances:
+            result = retire_baseline(self.database, self.device, komodo, remove_stacks=False, remove_monitoring=False)
+            self.assertEqual(result["glances"], {"status": "pending"})
+            self.assertEqual(result["monitoring"], {"status": "pending", "components": ["wud"]})
+            glances.assert_not_called()
+            result = retire_baseline(self.database, self.device, komodo, remove_stacks=False)
+            self.assertEqual(result["monitoring"]["reason"], "monitoring-hub-not-configured")
+            glances.assert_called_once_with(komodo, self.database, self.device, apply=True, remove=True)
+        save_registration(self.database, self.device["id"], None)
+        with self.assertRaisesRegex(ValueError, "monitoring hub"):
+            retire_baseline(self.database, self.device, komodo, adopt_monitoring=True)
+        komodo._request.assert_not_called()

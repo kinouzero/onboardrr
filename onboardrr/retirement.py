@@ -11,7 +11,6 @@ from .runs import Ownership, ResourceKind, RunStore, device_id
 from .stacks import BASELINE, wait_update
 from .storage import connect, device_lock, provisioning_lock
 
-
 ORDER = {
     ResourceKind.KOMODO_STACK: 0,
     ResourceKind.KOMODO_VARIABLE: 1,
@@ -30,14 +29,18 @@ ORDER = {
 
 
 def retirement_plan(database, name, *, purge=False):
+    from .glances import read_registration
+
     with connect(database) as connection:
         identifier = device_id(connection, name)
+        # A detached server still proves passkey ownership. Transferred stacks
+        # must never be destroyed when their host is later decommissioned.
         observations = connection.execute(
             """
             SELECT kind, reference, ownership, backup_id, content_sha256
             FROM run_resources AS resource
             JOIN runs ON runs.id = resource.run_id
-            WHERE runs.device_id = ?
+            WHERE runs.device_id = ? AND (resource.retired_at IS NULL OR resource.kind = 'komodo-server')
             ORDER BY runs.rowid
             """,
             (identifier,),
@@ -56,9 +59,7 @@ def retirement_plan(database, name, *, purge=False):
         ownership = item["ownership"]
         if ownership == Ownership.MODIFIED:
             action = "restore"
-        elif ownership == Ownership.REUSED:
-            action = "preserve"
-        elif kind == ResourceKind.GOKU_DIRECTORY and not purge:
+        elif ownership == Ownership.REUSED or (kind == ResourceKind.GOKU_DIRECTORY and not purge):
             action = "preserve"
         elif kind == ResourceKind.PACKAGE:
             action = "review-package-use"
@@ -74,6 +75,8 @@ def retirement_plan(database, name, *, purge=False):
     registration = monitoring_registration(database, identifier) if not purge else None
     if registration:
         result["monitoring"] = {"status": "pending", "components": sorted(registration["owned"])}
+    if not purge and read_registration(database, identifier):
+        result["glances"] = {"status": "pending"}
     return result
 
 
@@ -81,10 +84,14 @@ def retire_baseline(database, device, komodo, *, pangolin=None, unregister_serve
                     delete_owned_private_route=False, monitoring=None, adopt_monitoring=False,
                     remove_stacks=True, remove_monitoring=True, stack_kind=None):
     """Remove owned baseline resources while preserving volumes and shared sites."""
+    from .glances import reconcile_glances
+
     with device_lock(database, device):
         result = retirement_plan(database, device["name"])
         actions = result["actions"]
         set_initial_status(actions)
+        if remove_monitoring and "glances" in result:
+            result["glances"] = reconcile_glances(komodo, database, device, apply=True, remove=True)
         if remove_monitoring and ("monitoring" in result or adopt_monitoring):
             if monitoring:
                 registration = monitoring_registration(database, device["id"])
@@ -139,10 +146,10 @@ def ensure_stacks_detached(komodo, name, actions):
     servers = komodo._request("/read", "ListServers", {"limit": 0})
     stacks = komodo._request("/read", "ListStacks", {"limit": 0})
     server_ids = {item["reference"] for item in actions if item["kind"] == ResourceKind.KOMODO_SERVER}
-    server_ids.update(server["id"] for server in servers if server["name"] == name)
+    server_ids.update(server["id"] for server in servers if server["name"].casefold() == name.casefold())
     stack_ids = {item["reference"] for item in actions if item["kind"] == ResourceKind.KOMODO_STACK}
     if any(stack["id"] in stack_ids or stack["info"].get("server_id") in server_ids for stack in stacks):
-        raise ValueError("Remove the host's Komodo stacks before detaching its Goku storage.")
+        raise ValueError("Remove the host's Komodo stacks before retiring Periphery or detaching Goku storage.")
 
 
 def retire_komodo_registration(database, device, komodo, *, apply=False, bao=None):
@@ -200,6 +207,11 @@ def periphery_secret_exists(bao, path):
     return True
 
 
+def _confirmed_removal(response, identifier):
+    resource_id = response.get("_id") if isinstance(response, dict) else None
+    return isinstance(resource_id, dict) and resource_id.get("$oid") == identifier
+
+
 def retire_komodo_server(device, komodo, actions, *, apply=True, servers=None):
     if servers is None:
         servers = {item["id"]: item for item in komodo._request("/read", "ListServers", {"limit": 0})}
@@ -222,7 +234,7 @@ def retire_komodo_server(device, komodo, actions, *, apply=True, servers=None):
         if not apply:
             continue
         deleted = komodo._request("/write", "DeleteServer", {"id": identifier})
-        if deleted.get("_id", {}).get("$oid") != identifier:
+        if not _confirmed_removal(deleted, identifier):
             raise ValueError("Komodo did not confirm removal of the expected server.")
         item["status"] = "removed"
 
@@ -272,7 +284,7 @@ def retire_komodo_stacks(device, komodo, actions, *, stack_kind=None):
         if (
             not MONGO_ID.fullmatch(item["reference"]) or stack.get("template")
             or stack["name"] not in baseline_names or stack["info"].get("swarm_id")
-            or server_id not in recorded_servers or not server or server["name"] != device["name"]
+            or server_id not in recorded_servers or not server or server.get("template") or server["name"] != device["name"]
         ):
             raise ValueError("A recorded stack no longer matches the device's Komodo baseline.")
     active_servers = {
@@ -302,10 +314,11 @@ def retire_komodo_stacks(device, komodo, actions, *, stack_kind=None):
         if server["info"].get("state") != "Ok":
             item["reason"] = "periphery-unavailable"
             continue
-        if stack["info"].get("state", "").casefold() not in {"running", "stopped", "down", "unhealthy"}:
+        state = stack["info"].get("state")
+        if not isinstance(state, str) or state.casefold() not in {"running", "stopped", "down", "unhealthy"}:
             item["reason"] = "stack-state-unavailable"
             continue
-        if stack["info"]["state"].casefold() != "down":
+        if state.casefold() != "down":
             update = komodo._request(
                 "/execute", "DestroyStack", {"stack": identifier, "remove_orphans": False},
             )
@@ -315,12 +328,14 @@ def retire_komodo_stacks(device, komodo, actions, *, stack_kind=None):
         if not live:
             item["status"] = "absent"
             continue
-        if live["name"] != stack["name"] or live["info"].get("server_id") != server["id"] or live.get("template"):
+        if (live["name"] != stack["name"] or live["info"].get("server_id") != server["id"]
+                or live.get("template") or live["info"].get("swarm_id")):
             raise ValueError("The stack changed during retirement.")
-        if live["info"].get("state", "").casefold() != "down":
+        current_state = live["info"].get("state")
+        if not isinstance(current_state, str) or current_state.casefold() != "down":
             item["reason"] = "stack-still-present"
             continue
         deleted = komodo._request("/write", "DeleteStack", {"id": identifier})
-        if deleted.get("_id", {}).get("$oid") != identifier:
+        if not _confirmed_removal(deleted, identifier):
             raise ValueError("Komodo did not confirm removal of the expected stack.")
         item["status"] = "removed"

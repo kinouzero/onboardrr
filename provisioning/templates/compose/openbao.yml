@@ -1,0 +1,83 @@
+name: secrets
+
+networks:
+  default:
+    name: ${HOSTNAME}
+    external: true
+
+services:
+  openbao:
+    cap_add:
+      - IPC_LOCK
+    command:
+      - server
+    container_name: openbao
+    depends_on:
+      openbao-postgres:
+        condition: service_healthy
+    env_file:
+      - path: ${HOME}/.config/docker/openbao/bootstrap/openbao.env
+        format: raw
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:8200/v1/sys/health']
+      timeout: 10s
+    image: ghcr.io/openbao/openbao
+    labels:
+      docker.stack: secrets
+      homepage.group: Docker ${HOSTNAME}
+      homepage.href: ${URL_BAO}
+      homepage.icon: sh-openbao
+      homepage.name: openbao
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      kuma.__web: '"${URL_BAO}"'
+      wud.display.icon: sh-openbao
+      wud.display.name: openbao
+      wud.link.template: https://github.com/openbao/openbao/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    mem_swappiness: 0
+    networks:
+      - default
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/openbao/config:/openbao/config:ro
+      - ${HOME}/.config/docker/openbao/logs:/openbao/logs
+      - /etc/localtime:/etc/localtime:ro
+
+  openbao-postgres:
+    container_name: openbao-postgres
+    env_file:
+      - path: ${HOME}/.config/docker/openbao/bootstrap/openbao-postgres.env
+        format: raw
+    environment:
+      POSTGRES_DB: openbao
+      POSTGRES_USER: ${USER}
+      TZ: ${TZ:-Europe/Paris}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD, pg_isready, -d, openbao, -U, '${USER}']
+      timeout: 10s
+    image: postgres:19.0-bookworm
+    labels:
+      docker.stack: secrets
+      homepage.group: Databases
+      homepage.href: ${URL_DB:-${URL_BAO}}
+      homepage.icon: sh-postgresql
+      homepage.name: openbao-postgres
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-postgresql
+      wud.display.name: openbao-postgres
+      wud.tag.include: '^19\.\d+-bookworm$$'
+      wud.watch.digest: true
+    networks:
+      - default
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/openbao/db:/var/lib/postgresql
+      - /etc/localtime:/etc/localtime:ro

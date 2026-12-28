@@ -9,8 +9,11 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+from unittest.mock import patch
 
 from onboardrr.__main__ import main
+from onboardrr.inventory import Inventory, default_database
+from onboardrr.storage import device_lock, provisioning_lock
 
 
 class InventoryCliTest(unittest.TestCase):
@@ -24,6 +27,7 @@ class InventoryCliTest(unittest.TestCase):
             [sys.executable, "-m", "onboardrr", "--database", str(self.database), *arguments],
             capture_output=True,
             text=True,
+            check=False,
             timeout=10,
             env={**os.environ, "XDG_CONFIG_HOME": str(self.database.parent)},
         )
@@ -46,6 +50,13 @@ class InventoryCliTest(unittest.TestCase):
         result = self.subprocess_command("list")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), [])
+
+    def test_database_location_ignores_relative_state_directories(self):
+        home = self.database.parent
+        for state, base in (("", home / ".local/state"), ("relative", home / ".local/state"), (str(home), home)):
+            with (self.subTest(state=state), patch.dict(os.environ, {"XDG_STATE_HOME": state}),
+                  patch.object(Path, "home", return_value=home)):
+                self.assertEqual(default_database(), base / "onboardrr/inventory.sqlite3")
 
     def test_registration_persists_and_is_idempotent(self):
         original = self.record("add", "Lab", "LAB.local.", "--user", "operator")
@@ -74,6 +85,51 @@ class InventoryCliTest(unittest.TestCase):
         self.assertEqual(result["host"], "2001:db8::1")
         self.assertEqual(result["ssh_port"], 2222)
 
+    def test_set_host_rejects_unknown_devices_scoped_ips_and_equivalent_ipv6_endpoints(self):
+        first = self.record("add", "lab", "--user", "operator")
+        other = self.record("add", "other", "2001:db8::1", "--user", "operator")
+        for name, address, reason in (
+            ("lab", "2001:0db8::1", "already registered"),
+            ("missing", "new.local", "Unknown device"),
+            ("lab", "fe80::1%wlan0", "Host must be"),
+        ):
+            with self.subTest(name=name, address=address):
+                result = self.command("set-host", name, address)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(reason, result.stderr)
+                self.assertEqual(self.record("list"), [first, other])
+
+    def test_set_host_refuses_changes_during_device_operations_and_automatic_workflows(self):
+        device = self.record("add", "lab", "--user", "operator")
+        self.record("add", "other", "--user", "operator")
+        for lock in (
+            provisioning_lock(self.database, f"auto-{device['id']}"),
+            device_lock(self.database, device),
+        ):
+            with self.subTest(lock=lock), lock:
+                result = self.command("set-host", "lab", "192.0.2.3")
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("already running", result.stderr)
+                self.assertEqual(self.record("list")[0], device)
+                self.assertEqual(self.record("set-host", "other", "192.0.2.4")["host"], "192.0.2.4")
+        self.assertEqual(self.record("set-host", "lab", "192.0.2.3")["host"], "192.0.2.3")
+
+    def test_non_ascii_name_cannot_address_an_existing_ascii_device(self):
+        device = self.record("add", "kiosk", "--user", "operator")
+        for args in (("set-host", "Kiosk", "192.0.2.1"), ("set-profile", "Kiosk", "nas"),
+                     ("run", "open", "Kiosk")):
+            with self.subTest(command=args[0]):
+                self.assertEqual(self.command(*args).returncode, 1)
+        self.assertEqual(self.record("list"), [device])
+        self.assertEqual(self.record("run", "list", "kiosk"), [])
+
+    def test_inventory_rejects_invalid_port_types_and_profiles_before_persisting(self):
+        inventory = Inventory(self.database)
+        for port, profile in ((True, "server"), (22.5, "nas"), (22, "other")):
+            with self.subTest(port=port, profile=profile), self.assertRaises(ValueError):
+                inventory.add("lab", None, "operator", port, profile)
+        self.assertFalse(self.database.exists())
+
     def test_platform_profiles_persist_and_select_their_own_run_steps(self):
         server = self.record("add", "zero", "zero.local", "--user", "operator", "--profile", "serveur")
         self.assertEqual(server["profile"], "server")
@@ -98,6 +154,7 @@ class InventoryCliTest(unittest.TestCase):
             ("lab", "lab.local", "--user", "operator", "--port", "65536"),
             ("lab", "lab.local", "--user", "user with spaces"),
             ("lab device", "lab.local", "--user", "operator"),
+            ("Kiosk", "lab.local", "--user", "operator"),
             ("lab", "lab.local", "--user", "operator", "--profile", "unknown"),
         ]
         for arguments in cases:

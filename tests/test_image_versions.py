@@ -83,3 +83,88 @@ class ImageVersionsTest(unittest.TestCase):
             resolve_images("services: {app: {image: private.example/dev/app:1.0.0, "
                            "labels: ['wud.tag.include=.*']}}", Mock(), {})
         tags.assert_not_called()
+
+    @patch("onboardrr.image_versions.DOCKER_HUB")
+    def test_incomplete_or_unbounded_hub_pages_are_never_cached_as_a_complete_listing(self, hub):
+        compose = "services: {app: {image: alpine:3.18, labels: ['wud.tag.include=.*']}}"
+        for response, error in (
+            ({"results": [tag("3.19")]}, "invalid tag list"),
+            ({"next": None, "results": [tag("3.19"), {"name": "3.20", "images": [None]}]}, "invalid tag metadata"),
+            ({"next": "continue", "results": []}, "pagination limit"),
+        ):
+            cache = {}
+            hub.request.return_value = response
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                resolve_images(compose, lambda: "arm64", cache)
+            self.assertEqual(cache, {})
+
+    @patch("onboardrr.image_versions.docker_hub_tags")
+    def test_canonical_repositories_share_one_listing_but_filter_each_service_platform(self, tags):
+        tags.return_value = [tag("1.2", "amd64"), tag("1.1"), tag("1.3", variant="v9"),
+                             {**tag("1.4"), "tag_status": "inactive"}]
+        compose = """services:
+  app:
+    image: 'docker.io/library/alpine:1.0'
+    labels: ['wud.tag.include=.*']
+    platform: linux/arm64/v8
+  worker:
+    image: index.docker.io/alpine:1.0
+    labels: ['wud.tag.include=.*']
+"""
+        result, changes = resolve_images(compose, lambda: "amd64", {})
+        self.assertEqual(result, compose.replace("library/alpine:1.0", "library/alpine:1.1")
+                         .replace("index.docker.io/alpine:1.0", "index.docker.io/alpine:1.2"))
+        self.assertEqual(set(changes), {"app", "worker"})
+        tags.assert_called_once_with("library/alpine")
+
+    def test_exclude_only_keeps_the_release_family_and_ignores_non_versions(self):
+        tags = [tag(name) for name in ("v2.0-alpine", "1.9-alpine", "v2.1-debian", "v2.2.0-alpine", "edge")]
+        labels = {"wud.tag.exclude": r"^v2\.0-"}
+        self.assertEqual(select_tag(tags, "v1.0-alpine", labels, ["linux", "arm64"]), "v1.0-alpine")
+        self.assertEqual(select_tag(tags, "latest", labels, ["linux", "arm64"]), "latest")
+
+    def test_malformed_wud_rules_fail_before_an_image_can_be_selected(self):
+        for key, rule, error in (
+            ("include", "[", "regular expression"),
+            ("exclude", r"^$${unsupported}", "filter variable"),
+            ("transform", r"^(.*)$", "pattern => replacement"),
+            ("transform", r"^(.*)$ => $$2", "missing capture group"),
+        ):
+            with self.subTest(rule=rule), self.assertRaisesRegex(ValueError, error):
+                select_tag([tag("2.0")], "1.0", {"wud.tag." + key: rule}, ["linux", "arm64"])
+
+    @patch("onboardrr.image_versions.docker_hub_tags")
+    def test_invalid_or_untracked_yaml_never_fetches_tags(self, tags):
+        host = Mock(return_value="arm64")
+        untouched = "services: ["
+        self.assertEqual(resolve_images(untouched, host, {}), (untouched, {}))
+        for source, reason in (
+            ("services: [", "Invalid YAML"),
+            ("services: [app]", "Invalid services"),
+            ("services: {app: {image: 12, labels: ['wud.tag.include=.*']}}", "string image"),
+            ("services: {app: {image: app:1, platform: android, labels: ['wud.tag.include=.*']}}", "Linux platform"),
+        ):
+            with self.subTest(source=source), self.assertRaisesRegex(ValueError, reason):
+                resolve_images(source + " # wud.tag.include", host, {})
+        host.assert_not_called()
+        tags.assert_not_called()
+
+    def test_ambiguous_yaml_sources_are_not_rewritten_when_an_update_is_available(self):
+        for body, reason in (
+            ("    image: app:1\n    image: app:1", "Duplicate"),
+            ("    image: &tag app:1", "anchor"),
+            ("    image: |-\n      app:1", "inline"),
+            ("    <<: {image: app:1}", "inline"),
+            ("    image: app:1\n  worker: *shared", "distinct"),
+        ):
+            compose = "services:\n  web: &shared\n    labels: ['wud.tag.include=.*']\n" + body
+            with self.subTest(body=body), self.assertRaisesRegex(ValueError, reason):
+                resolve_images(compose, lambda: "arm64", {"library/app": [tag("2")]})
+        inherited = "services: {<<: {web: {image: app:1, labels: ['wud.tag.include=.*']}}}"
+        with self.assertRaisesRegex(ValueError, "inline"):
+            resolve_images(inherited, lambda: "arm64", {"library/app": [tag("2")]})
+
+    def test_repeated_resolution_of_a_pinned_version_is_a_no_op(self):
+        compose = "services: {app: {image: alpine:3.19, labels: ['wud.tag.include=.*']}}"
+        cache = {"library/alpine": [tag("3.19"), tag("3.18")]}
+        self.assertEqual(resolve_images(compose, lambda: "arm64", cache), (compose, {}))

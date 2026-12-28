@@ -46,11 +46,19 @@ path "services/data/node-exporter/PORT" {
   capabilities = ["read"]
 }
 
+path "services/data/glances/PORT" {
+  capabilities = ["read"]
+}
+
 path "services/data/beszel/AGENT_PORT" {
   capabilities = ["read"]
 }
 
 path "services/data/komodo/onboardrr" {
+  capabilities = ["read"]
+}
+
+path "services/data/pangolin/URL" {
   capabilities = ["read"]
 }
 
@@ -83,5 +91,9 @@ path "hosts/data/+/IP" {
 }
 
 path "hosts/data/+/HOST_IP" {
+  capabilities = ["read"]
+}
+
+path "services/data/zerobyte/onboardrr" {
   capabilities = ["read"]
 }

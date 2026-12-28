@@ -60,9 +60,12 @@ def retire_shell(database, device, known_hosts, public_key, *, apply):
     request = json.dumps({"operation": "shell", "device": device["name"], "profile": device["profile"],
                           "apply": apply}).encode()
     key = ssh.load_public_key(public_key)
-    with device_lock(database, device), ssh.agent_identity(key) as agent:
-        with ssh.connect(device, known_hosts, key=agent) as client:
-            report = json.loads(ssh.script(client, "retire_host.py", request))
+    with (
+        device_lock(database, device),
+        ssh.agent_identity(key) as agent,
+        ssh.connect(device, known_hosts, key=agent) as client,
+    ):
+        report = json.loads(ssh.script(client, "retire_host.py", request))
     if "error" in report:
         raise ValueError(report["error"])
     return {"device": device["name"], "mode": "apply" if apply else "preview", **report}

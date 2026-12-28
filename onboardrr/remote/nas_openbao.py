@@ -8,6 +8,7 @@ import subprocess
 import sys
 import time
 from base64 import b64decode
+from copy import deepcopy
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -60,39 +61,18 @@ def write_private(path, contents):
     return True
 
 
-def agent_service(variant, request, root):
-    name = f"openbao-agent-{variant}"
-    output = "cache" if variant == "compose" else "rendered"
-    arguments = ["agent", "-config=/agent/agent.hcl"]
-    device = request["device"]
-    transport, endpoint = (
-        ("socket", "/var/run/docker.sock") if request.get("kuma_local")
-        else ("tcp", f'http://{request["address"]}:{request["port"]}')
+def agent_service(variant, model, root):
+    service = model["services"][f"openbao-agent-{variant}"]
+    service["user"] = service["user"].replace("${PUID}", str(os.getuid())).replace(
+        "${PGID}", str(os.getgid())
     )
-    label = ", ".join(json.dumps(value) for value in (device, transport, endpoint))
-    return {
-        "container_name": name, "image": request["image"], "restart": "always",
-        "user": f"{os.getuid()}:{os.getgid()}",
-        "labels": {
-            "docker.stack": "secrets", "homepage.href": request["agent"]["url"].replace("$", "$$"),
-            "homepage.group": f"Docker {device}", "homepage.icon": "sh-openbao",
-            "homepage.name": name, "komodo.skip": "", "kuma.__docker": label,
-            "wud.display.icon": "sh-openbao", "wud.display.name": name,
-            "wud.link.template": "https://github.com/" + (
-                "openbao/openbao" if variant == "komodo" else "moghtech/komodo"
-            ) + "/releases",
-            "wud.tag.include": r"^\d+\.\d+\.\d+$$",
-        },
-        "volumes": [
-            {"type": "bind", "source": str(root / "agent").replace("$", "$$"),
-             "target": "/agent", "read_only": True},
-            {"type": "bind", "source": str(root / output).replace("$", "$$"), "target": f"/{output}"},
-        ],
-        **({"command": arguments, "network_mode": "bridge"} if variant == "compose" else {
-            "entrypoint": ["/usr/bin/bao", *arguments], "cap_drop": ["ALL"],
-            "security_opt": ["no-new-privileges:true"],
-        }),
-    }
+    directory = str(root / variant).replace("$", "$$")
+    for index, mount in enumerate(service["volumes"]):
+        if isinstance(mount, str):
+            service["volumes"][index] = mount.replace("${OPENBAO_AGENT_DIR}", directory)
+        elif isinstance(mount, dict) and "source" in mount:
+            mount["source"] = mount["source"].replace("${OPENBAO_AGENT_DIR}", directory)
+    return service
 
 
 def legacy_deployment(root, variant, compose):
@@ -140,26 +120,57 @@ def legacy_deployment(root, variant, compose):
     return command, name, details["running"]
 
 
+def agent_in_baseline(workspace, variant):
+    name = f"openbao-agent-{variant}"
+    return bool(docker("ps", "-aq", "--filter", f"name=^/{name}$",
+                       "--filter", "label=com.docker.compose.project=baseline",
+                       "--filter", f"label=com.docker.compose.service={name}",
+                       "--filter", f"label=com.docker.compose.project.config_files={workspace / 'compose.baseline.yml'}"))
+
+
+def agent_manifest(compose, model, services):
+    check_private_file(compose)
+    if compose.exists():
+        message = "Review the existing NAS OpenBao Compose project before updating its agents."
+        try:
+            existing = json.loads(compose.read_text())
+        except ValueError:
+            raise ValueError(message) from None
+        known = {"openbao", "openbao-postgres", "openbao-agent-compose", "openbao-agent-komodo"}
+        if (not isinstance(existing, dict) or not isinstance(existing.get("services"), dict)
+                or existing.get("name", "secrets") != "secrets"
+                or ("name" not in existing and known.isdisjoint(existing["services"]))):
+            raise ValueError(message)
+        existing["services"].update(services)
+    else:
+        existing = {**model, "services": services}
+    return (json.dumps(existing, indent=2) + "\n").encode()
+
+
 def install(request):
     root = Path.home() / ".config/docker/openbao"
     workspace = Path.home() / ".docker/compose"
     compose, env = workspace / "compose.openbao.yml", root / "compose.env"
     agent = request["agent"]
+    model = deepcopy(request["compose"])
     variants = {"compose": agent, **({"komodo": agent["komodo"]} if "komodo" in agent else {})}
-    previous = [deployment for variant in variants if (deployment := legacy_deployment(root, variant, compose))]
+    in_baseline = {variant for variant in variants if agent_in_baseline(workspace, variant)}
+    previous = [deployment for variant in variants.keys() - in_baseline
+                if (deployment := legacy_deployment(root, variant, compose))]
     for path in (root.parent.parent, root.parent, root):
         directory(path)
     workspace.mkdir(parents=True, mode=0o700, exist_ok=True)
-    services, rendered, credentials_changed = {}, {}, False
+    services, rendered, inputs = {}, {}, {}
     for variant, credentials in variants.items():
         base = root / variant
         output = base / ("cache" if variant == "compose" else "rendered")
         for path in (base, base / "agent", output):
             directory(path)
-        credentials_changed |= write_private(base / "agent/agent.hcl", b64decode(credentials["config_b64"], validate=True))
-        credentials_changed |= write_private(base / "agent/role-id", (credentials["role_id"] + "\n").encode())
-        credentials_changed |= write_private(base / "agent/secret-id", (credentials["secret_id"] + "\n").encode())
-        services[f"openbao-agent-{variant}"] = agent_service(variant, request, base)
+        inputs[base / "agent/agent.hcl"] = b64decode(credentials["config_b64"], validate=True)
+        inputs[base / "agent/role-id"] = (credentials["role_id"] + "\n").encode()
+        inputs[base / "agent/secret-id"] = (credentials["secret_id"] + "\n").encode()
+        if variant not in in_baseline:
+            services[f"openbao-agent-{variant}"] = agent_service(variant, model, root)
         names = [f"{item}.env" for item in credentials["projects"]] if variant == "compose" else ["core.config.toml"]
         for name in names:
             if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]+", name):
@@ -168,16 +179,33 @@ def install(request):
             check_private_file(file)
             rendered[file] = file.stat().st_mtime_ns if previous and variant == "compose" and file.exists() else None
     values = {"URL_BAO": json.dumps(agent["url"]), "DOCKER_HOSTNAME": request["device"],
-              "HOST_IP": request["address"], "DOCKER_API_PORT": request["port"]}
-    write_private(env, "".join(f"{key}={value}\n" for key, value in values.items()).encode())
-    write_private(compose, (json.dumps({"name": "secrets", "services": services}, indent=2) + "\n").encode())
+              "HOST_IP": request["address"], "HOSTNAME": request["device"], "DOCKER_API_PORT": request["port"]}
+    # Validate both agents and their shared project before rotating either identity.
+    manifest = agent_manifest(compose, model, services) if services else None
+    for path in (*inputs, env):
+        check_private_file(path)
+    credentials_changed = False
+    for path, contents in inputs.items():
+        credentials_changed |= write_private(path, contents)
+    write_private(env, "".join(f"{key}={value}\n" for key, value in sorted(values.items())).encode())
+    if manifest is not None:
+        write_private(compose, manifest)
     command = ("compose", "--project-name", "secrets", "--env-file", str(env), "-f", str(compose))
     force = ("--force-recreate",) if credentials_changed or previous else ()
     try:
-        docker(*command, "up", "--detach", "--no-deps", *force, *services)
+        if services:
+            docker(*command, "up", "--detach", "--no-deps", *force, *services)
+        for variant in sorted(in_baseline):
+            name = f"openbao-agent-{variant}"
+            if credentials_changed:
+                docker("restart", name)
+            elif docker("inspect", "--format", "{{.State.Running}}", name) != "true":
+                docker("start", name)
         for _ in range(30):
-            running = set(docker(*command, "ps", "--status", "running", "--services").splitlines())
-            if services.keys() <= running and all(
+            running = set(docker(*command, "ps", "--status", "running", "--services").splitlines()) if services else set()
+            running.update(f"openbao-agent-{variant}" for variant in in_baseline
+                           if docker("inspect", "--format", "{{.State.Running}}", f"openbao-agent-{variant}") == "true")
+            if {f"openbao-agent-{variant}" for variant in variants} <= running and all(
                 file.is_file() and not file.is_symlink() and file.stat().st_uid == os.getuid()
                 and stat.S_IMODE(file.stat().st_mode) == 0o600 and file.stat().st_size
                 and file.stat().st_mtime_ns != prior_mtime

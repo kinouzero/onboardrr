@@ -44,11 +44,58 @@ class RunStoreTest(unittest.TestCase):
         self.device = self.inventory.add("lab", "lab.local", "operator", 22, PROFILE)
         self.store = RunStore(self.database)
 
+    def test_server_inference_ignores_retired_and_other_device_records_and_rejects_ambiguity(self):
+        device_id = self.device["id"]
+        self.inventory.add("other", "other.local", "operator", 22, PROFILE)
+        self.assertIsNone(self.store.recorded_komodo_server(device_id))
+        for host, reference in (("other", "other-server"), ("lab", "first"), ("lab", "first"), ("lab", "second")):
+            run = self.store.open(host)["id"]
+            self.store.record_resource(run, "ssh", Resource(ResourceKind.KOMODO_SERVER, reference, Ownership.REUSED))
+            if reference == "first":
+                self.assertEqual(self.store.recorded_komodo_server(device_id), "first")
+            for step in STEPS:
+                self.store.complete_step(run, step)
+        self.assertIsNone(self.store.recorded_komodo_server(device_id))
+        self.store.unregister_komodo(device_id, ["first"])
+        self.assertEqual(self.store.recorded_komodo_server(device_id), "second")
+
+    def test_stack_transfer_is_atomic_and_scoped_by_host_kind_and_reference_across_runs(self):
+        device = self.device["id"]
+        self.inventory.add("other", "other.local", "operator", 22, PROFILE)
+        moved, kept, foreign = "a" * 24, "b" * 24, "c" * 24
+        other = self.store.open("other")["id"]
+        for ref in (foreign, moved):
+            self.store.record_resource(other, "ssh", Resource(ResourceKind.KOMODO_STACK, ref, Ownership.REUSED))
+        runs = []
+        for owner in (Ownership.CREATED, Ownership.REUSED):
+            run = self.store.open("lab")["id"]
+            runs.append(run)
+            for step in STEPS:
+                if step == "komodo-stacks":
+                    self.store.record_resource(run, step, Resource(ResourceKind.KOMODO_STACK, moved, owner))
+                    self.store.record_resource(run, step, Resource(ResourceKind.KOMODO_STACK, kept, owner))
+                    self.store.record_resource(run, step, Resource(ResourceKind.KOMODO_VARIABLE, moved, owner))
+                self.store.complete_step(run, step)
+
+        self.assertEqual(self.store.retire_komodo_stacks(device, []), 0)
+        for invalid in ("lab-monitoring", None, foreign):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                self.store.retire_komodo_stacks(device, [moved, invalid])
+        self.assertEqual(self.store.retire_komodo_stacks(device, [moved, moved]), 2)
+        self.assertEqual(self.store.retire_komodo_stacks(device, [moved]), 0)
+        self.assertEqual(len(self.store.show(other)["resources"]), 2)
+        for run in runs:
+            record = self.store.show(run)
+            self.assertEqual(record["status"], "completed")
+            self.assertEqual({(item["kind"], item["reference"]) for item in record["resources"]},
+                             {("komodo-stack", kept), ("komodo-variable", moved)})
+
     def cli(self, *arguments, expected_code=0):
         result = subprocess.run(
             [sys.executable, "-m", "onboardrr", "--database", str(self.database), *arguments],
             capture_output=True,
             text=True,
+            check=False,
             timeout=10,
         )
         self.assertEqual(result.returncode, expected_code, result.stderr)
@@ -68,6 +115,24 @@ class RunStoreTest(unittest.TestCase):
         self.assertEqual([step["name"] for step in details["steps"]], list(STEPS))
         self.assertIn("Unknown device", self.cli("run", "open", "missing", expected_code=1))
         self.assertIn("Unknown run", self.cli("run", "show", "missing", expected_code=1))
+
+    def test_latest_is_scoped_to_one_device_and_never_opens_a_run(self):
+        self.inventory.add("spare", "spare.local", "operator", 22, PROFILE)
+        self.store.open("spare")
+        self.assertIsNone(self.store.latest("lab"))
+        self.assertEqual(self.store.list("lab"), [])
+        with self.assertRaisesRegex(ValueError, "Unknown device"):
+            self.store.latest("missing")
+
+        run = self.store.open("lab")
+        self.store.record_resource(run["id"], STEPS[0], Resource(ResourceKind.SSH_KEY, "key", Ownership.CREATED))
+        self.store.mark_failed(run["id"], STEPS[0])
+        self.assertEqual(self.store.latest("LAB"), self.store.list("lab")[0])
+        for step in STEPS:
+            self.store.complete_step(run["id"], step)
+        self.assertEqual(self.store.latest("lab"), self.store.list("lab")[0])
+        new_run = self.store.open("lab")
+        self.assertEqual(self.store.latest("lab"), new_run)
 
     def test_cli_defaults_to_mdns_and_changes_an_address_without_losing_the_run(self):
         new_device = self.cli("add", "spare", "--user", "operator")
@@ -150,8 +215,38 @@ class RunStoreTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Only a modified resource"):
             Resource(ResourceKind.HOST_FILE, "/etc/fstab", Ownership.REUSED, uuid4())
 
+    def test_rejects_unknown_ownership_and_untrusted_cleanup_digests(self):
+        with self.assertRaisesRegex(ValueError, "ownership"):
+            Resource(ResourceKind.GOKU_FILE, "compose.yml", "created")
+        for kind, ownership, digest in (
+            (ResourceKind.GOKU_FILE, Ownership.REUSED, "a" * 64),
+            (ResourceKind.HOST_FILE, Ownership.CREATED, "a" * 64),
+            (ResourceKind.GOKU_FILE, Ownership.CREATED, 123),
+            (ResourceKind.GOKU_FILE, Ownership.CREATED, "not-a-digest"),
+        ):
+            with self.subTest(kind=kind, ownership=ownership, digest=digest), self.assertRaisesRegex(ValueError, "digest"):
+                Resource(kind, "compose.yml", ownership, content_sha256=digest)
+
+    def test_raw_failure_output_cannot_be_saved_in_history(self):
+        run = self.store.open("lab")
+        before = self.store.show(run["id"])
+        with self.assertRaisesRegex(ValueError, "non-secret failure code") as error:
+            self.store.mark_failed(run["id"], run["next_step"], "private-fixture")
+        self.assertNotIn("private-fixture", str(error.exception))
+        self.assertEqual(self.store.show(run["id"]), before)
+
 
 class StateMigrationTest(unittest.TestCase):
+    def test_newer_inventory_schema_is_not_downgraded(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        database = Path(directory) / "future.sqlite3"
+        with closing(sqlite3.connect(database)) as connection, connection:
+            connection.execute(f"PRAGMA user_version = {len(MIGRATIONS) + 1}")
+        before = database.read_bytes()
+        with self.assertRaisesRegex(ValueError, "Unsupported Onboardrr database schema"):
+            Inventory(database).add("lab", None, "operator", 22, PROFILE)
+        self.assertEqual(database.read_bytes(), before)
+
     def test_existing_unversioned_inventory_is_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "legacy.sqlite3"

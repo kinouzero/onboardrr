@@ -16,10 +16,14 @@ from .runtime import system_environment
 from .secrets import storage_smb_record
 
 
+def provisioning_directory(package):
+    """Prefer assets bundled in the installed package over a source checkout."""
+    bundled = package / "provisioning"
+    return bundled if bundled.is_dir() else package.parent / "provisioning"
+
+
 PACKAGE_PATH = Path(__file__).resolve().parent
-PROVISIONING = PACKAGE_PATH / "provisioning"
-if not PROVISIONING.is_dir():
-    PROVISIONING = PACKAGE_PATH.parent / "provisioning"
+PROVISIONING = provisioning_directory(PACKAGE_PATH)
 
 
 def prepare_linux(device, known_hosts, cifs_source, nfs_source, bao, *,
@@ -38,9 +42,21 @@ def prepare_linux(device, known_hosts, cifs_source, nfs_source, bao, *,
     if component:
         variables["onboardrr_component"] = component
     if compose_agent is not None:
+        from .compose_templates import openbao_agent_template
+
         variables["onboardrr_compose_agent"] = compose_agent
-        probe = (PACKAGE_PATH / "remote/kuma.py").read_bytes()
-        variables["onboardrr_kuma_probe_b64"] = base64.b64encode(probe).decode()
+        if not check:
+            from . import ssh
+            from .deployment_images import (
+                resolve_deployment_images,
+                target_architecture,
+            )
+
+            template = openbao_agent_template()
+            with ssh.connect(device, known_hosts) as client:
+                architecture = target_architecture(client)
+            resolve_deployment_images(template, architecture, name)
+            variables["onboardrr_openbao_agent_template"] = template
     if docker_auth is not None and not check:
         variables["onboardrr_docker_auth"] = docker_auth
     if inotify_instances is not None:
@@ -63,7 +79,7 @@ def prepare_linux(device, known_hosts, cifs_source, nfs_source, bao, *,
         variables["onboardrr_vnc"] = True
     if system_only:
         variables["onboardrr_system_only"] = True
-    else:
+    elif nfs_source:
         variables["onboardrr_nfs_source"] = nfs_source
     extra_shares = {name: source for name, source in (optional_mounts or {}).items() if source}
     if not system_only and extra_shares:
@@ -106,8 +122,11 @@ def run_ssh_probe(device, known_hosts, script, *, address=None, payload=None, pr
             input=json.dumps(payload) if payload is not None else None,
             capture_output=True, text=True, timeout=timeout, check=True, env=system_environment(),
         )
-        return json.loads(result.stdout)
-    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        report = json.loads(result.stdout)
+        if not isinstance(report, dict):
+            raise TypeError("Expected an object from the SSH probe.")
+        return report
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError) as error:
         raise ValueError(f"Could not complete the trusted SSH check at {destination}.") from error
 
 
@@ -143,7 +162,7 @@ def run_playbook(device, known_hosts, playbook, variables, *, check, become_pass
         if check:
             command.append("--check")
         result = subprocess.run(
-            command, input=json.dumps(variables), text=True, stdout=sys.stderr, env=environment,
+            command, input=json.dumps(variables), text=True, stdout=sys.stderr, env=environment, check=False,
         )
     if result.returncode != 0:
         raise ValueError(f"The {playbook} playbook failed with exit code {result.returncode}.")

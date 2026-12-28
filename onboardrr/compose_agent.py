@@ -7,22 +7,29 @@ import re
 from ipaddress import IPv4Address
 from pathlib import Path
 
-from .http_json import HttpStatusError
-from .inventory import HOST_LABEL
-from .remote.compose_update import PROJECT
-from .secrets import PATH_SEGMENT, OpenBao, configured_openbao, deployment_kv_path, deployment_layout, token_file
-
-
-APPROLE_ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
-MANAGED_AUTH = "onboardrr-compose"
-MANAGED_POLICY = "onboardrr-compose-host"
-KOMODO_AUTH = "onboardrr-komodo"
-BOOTSTRAP_FIELDS = (
-    "role_id", "secret_id", "projects", "docker_api_port", "host_ip", "komodo_role_id",
-    "komodo_secret_id", "komodo_common_mount", "komodo_newt_mount", "auth_mount",
-    "periphery_cache", "hostname_cache", "legacy_templates", "compose_config_variables",
-    "komodo_auth_mount", "komodo_template",
+from . import agent_identities
+from .agent_identities import (
+    APPROLE_ID,
+    BOOTSTRAP_FIELDS,
+    KOMODO_AUTH,
+    MANAGED_AUTH,
+    AgentRole,
+    retire_identities,
 )
+from .http_json import HttpStatusError
+from .inventory import HOST_LABEL, NAS_PROFILE
+from .remote.compose_update import PROJECT
+from .secrets import (
+    PATH_SEGMENT,
+    OpenBao,
+    configured_openbao,
+    deployment_kv_path,
+    deployment_layout,
+    token_file,
+)
+from .validation import require_type
+
+MANAGED_POLICY = agent_identities.MANAGED_POLICY
 COMPOSE_VARIABLES = r'''{{- if sprig_hasKey .Data.data "variables" -}}
 {{- $values := .Data.data.variables -}}
 {{- if not (sprig_kindIs "map" $values) -}}{{ parseJSON "expected a Compose variables map" }}{{- end -}}
@@ -100,19 +107,25 @@ def agent_credentials(url, auth_mount, role_id, secret_id, templates):
     }
 
 
-def managed_bootstrap(bao, device, path, *, layout="legacy"):
-    role = f"/v1/auth/{MANAGED_AUTH}/role/{device}"
-    project_metadata = deployment_kv_path(bao.mount, f"deployments/compose/{device}", metadata=True, layout=layout)
-
-    def request(method, route, data=None):
-        return bao.service.request(method, route, headers=bao.headers, operation="Compose Agent bootstrap", data=data)
-
+def registered_projects(bao, device, layout):
+    metadata = deployment_kv_path(bao.mount, f"deployments/compose/{device}", metadata=True, layout=layout)
     try:
-        projects = request("LIST", f"/v1/{project_metadata}")["data"]["keys"]
+        response = bao.service.request("LIST", f"/v1/{metadata}", headers=bao.headers,
+                                       operation="List agent Compose projects")
     except HttpStatusError as error:
         if error.status != 404:
             raise
-        projects = []
+        return []
+    data = response.get("data") if isinstance(response, dict) else None
+    names = data.get("keys") if isinstance(data, dict) else None
+    if (not isinstance(names, list) or not all(isinstance(name, str) and name for name in names)
+            or len(set(names)) != len(names)):
+        raise ValueError("OpenBao did not return a valid Compose project list.")
+    return names.copy()
+
+
+def managed_bootstrap(bao, device, path, *, layout="legacy"):
+    projects = registered_projects(bao, device, layout)
     try:
         bao.read(f"deployments/periphery/{device}", "passkey")
         periphery_cache = "periphery" not in projects
@@ -139,46 +152,12 @@ def managed_bootstrap(bao, device, path, *, layout="legacy"):
         except HttpStatusError as error:
             if error.status not in (400, 409):
                 raise
-            existing_projects = request("LIST", f"/v1/{project_metadata}")
-            if "config" not in existing_projects["data"]["keys"]:
-                raise error
-    settings = {
-        "bind_secret_id": "true", "token_no_default_policy": "true", "token_policies": MANAGED_POLICY,
-        "secret_id_num_uses": "0", "secret_id_ttl": "0", "token_num_uses": "0", "token_period": "3600",
-    }
-    try:
-        identity = request("GET", f"{role}/role-id")
-    except HttpStatusError as error:
-        if error.status != 404:
-            raise
-        request("POST", role, settings)
-        identity = request("GET", f"{role}/role-id")
-    role_id = identity["data"]["role_id"]
-    issued = request("POST", f"{role}/secret-id", {})["data"]
-    credentials = {"role_id": role_id, "secret_id": issued["secret_id"]}
-    auth = bao.service.request("POST", f"/v1/auth/{MANAGED_AUTH}/login", headers={},
-                               operation="verify managed Compose identity", data=credentials)["auth"]
-    if (auth.get("policies") != [MANAGED_POLICY] or auth.get("metadata", {}).get("role_name") != device):
-        request("POST", f"{role}/secret-id-accessor/destroy",
-                {"secret_id_accessor": issued["secret_id_accessor"]})
-        raise ValueError("The managed OpenBao AppRole does not have the expected host policy.")
-    bao.service.request("POST", "/v1/auth/token/revoke-self", headers={"X-Vault-Token": auth["client_token"]},
-                        operation="revoke bootstrap verification token", data={})
-    record = {
-        **credentials, "projects": ",".join(sorted(projects)),
-        "auth_mount": MANAGED_AUTH, "periphery_cache": periphery_cache, "hostname_cache": hostname_cache,
-    }
-    try:
-        bao.create(path, record)
-    except HttpStatusError as error:
-        if error.status not in (400, 409):
-            raise
-        existing, _ = bao.fields_with_version(path, *BOOTSTRAP_FIELDS)
-        if existing.get("secret_id") != record["secret_id"]:
-            request("POST", f"{role}/secret-id-accessor/destroy",
-                    {"secret_id_accessor": issued["secret_id_accessor"]})
-        return existing
-    return record
+            if "config" not in registered_projects(bao, device, layout):
+                raise
+    return AgentRole(bao, device).provision(path, {
+        "projects": ",".join(sorted(projects)), "periphery_cache": periphery_cache,
+        "hostname_cache": hostname_cache,
+    })
 
 
 def validate_projects(projects):
@@ -196,39 +175,79 @@ def compose_controller():
 
 
 def provision_core_identity(bao, device, path, record, version):
-    role_name = f"{device}-komodo-core"
-    policy = "onboardrr-komodo-core"
-    role = f"/v1/auth/{KOMODO_AUTH}/role/{role_name}"
+    return AgentRole(bao, device, core=True).provision(path, record, version=version)
 
-    def request(method, route, data=None):
-        return bao.service.request(method, route, headers=bao.headers, operation="Komodo Agent bootstrap", data=data)
 
-    try:
-        identity = request("GET", role + "/role-id")
-    except HttpStatusError as error:
-        if error.status != 404:
-            raise
-        request("POST", role, {"bind_secret_id": True, "token_no_default_policy": True,
-                               "token_policies": policy, "token_period": "3600"})
-        identity = request("GET", role + "/role-id")
-    issued = request("POST", role + "/secret-id", {})["data"]
-    credentials = {"role_id": identity["data"]["role_id"], "secret_id": issued["secret_id"]}
-    saved = False
-    try:
-        auth = bao.service.request("POST", f"/v1/auth/{KOMODO_AUTH}/login", headers={},
-                                   operation="verify Komodo Agent identity", data=credentials)["auth"]
-        bao.service.request("POST", "/v1/auth/token/revoke-self", headers={"X-Vault-Token": auth["client_token"]},
-                            operation="revoke bootstrap verification token", data={})
-        if auth.get("policies") != [policy] or auth.get("metadata", {}).get("role_name") != role_name:
-            raise ValueError("The Komodo OpenBao AppRole does not have the expected dedicated policy.")
-        fields = {"komodo_role_id": credentials["role_id"], "komodo_secret_id": credentials["secret_id"],
-                  "komodo_auth_mount": KOMODO_AUTH}
-        bao.patch(path, fields, version=version)
-        saved = True
-        return {**record, **fields}
-    finally:
-        if not saved:
-            request("POST", role + "/secret-id-accessor/destroy", {"secret_id_accessor": issued["secret_id_accessor"]})
+def retire_agent_credentials(device, *, apply=False):
+    """Retire managed SecretIDs after the caller has stopped both agents."""
+    return retire_identities(compose_controller(), device, apply=apply)
+
+
+def retire_stopped_agents(database, device, public_key, known_hosts, *, apply=False):
+    """Check the target engine before retiring either managed Agent identity."""
+    from . import ssh
+    from .storage import device_lock
+
+    key = ssh.load_public_key(Path(public_key).expanduser())
+    with device_lock(database, device), ssh.agent_identity(key) as identity:
+        with ssh.connect(device, Path(known_hosts).expanduser(), key=identity) as client:
+            state = ssh.script(client, "agent_status.py", b"", timeout=30,
+                               entware=device["profile"] == NAS_PROFILE).strip()
+        if state == b"active":
+            raise ValueError("Stop the Compose and Komodo OpenBao agents before retiring their credentials.")
+        if state != b"stopped":
+            raise ValueError("Could not verify the OpenBao agents. Check access to the local Docker socket.")
+        return retire_agent_credentials(device["name"], apply=apply)
+
+
+def compose_settings(record):
+    if not isinstance(record.get("projects"), str) or not record["projects"]:
+        raise ValueError("The OpenBao Agent bootstrap record requires a Compose project list.")
+    projects = sorted({name.strip() for name in record["projects"].split(",")})
+    validate_projects(projects)
+    legacy_templates = record.get("legacy_templates", {})
+    if (not isinstance(legacy_templates, dict) or not legacy_templates.keys() <= set(projects)
+            or not all(map(valid_template_source, legacy_templates.values()))):
+        raise ValueError("The OpenBao Compose Agent bootstrap record has invalid legacy templates.")
+    port = record.get("docker_api_port", os.environ.get("ONBOARDRR_DOCKER_API_PORT"))
+    if port is not None:
+        if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535:
+            raise ValueError("Set a valid Docker API port for the OpenBao Agent.")
+        port = int(port)
+    address = record.get("host_ip")
+    if address is not None:
+        invalid = "The OpenBao Agent bootstrap host_ip must be an IPv4 address."
+        require_type(address, str, invalid)
+        try:
+            address = str(IPv4Address(address))
+        except ValueError:
+            raise ValueError(invalid) from None
+    return projects, port, address
+
+
+def compose_templates(record, projects, device, mount, layout, auth_mount):
+    legacy_templates = record.get("legacy_templates", {})
+    templates = []
+    for project in projects:
+        path = deployment_kv_path(mount, f"deployments/compose/{device}/{project}", layout=layout)
+        open_record = '{{ with secret "' + path + '" -}}'
+        content = (open_record + '{{ if sprig_hasKey .Data.data "dotenv" }}{{ .Data.data.dotenv }}'
+                   r'{{ else }}{{ printf "# Managed by OpenBao Agent\n" }}{{ end }}'
+                   + COMPOSE_VARIABLES + '{{- end }}')
+        if project in legacy_templates:
+            content = legacy_templates[project]
+            if project == "config" and record.get("compose_config_variables") is True:
+                content += open_record + COMPOSE_VARIABLES + '{{- end }}'
+        elif project == "periphery" and record.get("periphery_cache") is True:
+            path = deployment_kv_path(mount, f"deployments/periphery/{device}", layout=layout)
+            content = '{{ with secret "' + path + '" }}PERIPHERY_PASSKEYS={{ toJSON .Data.data.passkey }}\n{{ end }}'
+        elif project == "onboardrr" and record.get("hostname_cache") is True:
+            path = f"hosts/data/{device}/HOSTNAME"
+            content = '{{ with secret "' + path + '" }}HOSTNAME={{ toJSON .Data.data.value }}\n{{ end }}'
+        if auth_mount == MANAGED_AUTH:
+            content = content.rstrip() + '\n{{ with secret "hosts/data/common/USER" }}USER={{ toJSON .Data.data.value }}\n{{ end }}'
+        templates.append(agent_template(content, f"/cache/{project}.env"))
+    return templates
 
 
 def configured_compose_agent(device, *, ensure=False, require_core=False, render_project=None):
@@ -260,73 +279,32 @@ def configured_compose_agent(device, *, ensure=False, require_core=False, render
             if failure.status in (403, 404):
                 raise ValueError("Configure the shared managed Compose AppRole mount and controller policy in OpenBao.") from None
             raise
+    if record.get("retirement_pending"):
+        raise ValueError("Finish OpenBao Agent credential retirement before provisioning this host.")
+    projects, port, address = compose_settings(record)
+    if record.get("komodo_retired") is True and "komodo_secret_id" in record:
+        raise ValueError("Review the retired Komodo Agent bootstrap record.")
+    if record.get("retired") is True:
+        if not ensure:
+            raise ValueError("Select OpenBao Agent setup to replace the retired host identity.")
+        if record.get("auth_mount") != MANAGED_AUTH or "secret_id" in record:
+            raise ValueError("Review the retired OpenBao Agent bootstrap record.")
+        issued = AgentRole(compose_controller(), device).provision(path, record, version=version)
+        record, version = bao.fields_with_version(path, *BOOTSTRAP_FIELDS)
+        if record != issued or record.get("retirement_pending"):
+            raise ValueError("The OpenBao Agent bootstrap record changed. Retry provisioning.")
     auth_mount = record.get("auth_mount", auth_mount)
     if not isinstance(auth_mount, str) or not PATH_SEGMENT.fullmatch(auth_mount):
         raise ValueError("Use a valid OpenBao AppRole mount.")
-    if not all(isinstance(record.get(key), str) for key in ("role_id", "secret_id", "projects")):
-        raise ValueError("The OpenBao Compose Agent bootstrap record is incomplete.")
-    role_id, secret_id = record["role_id"], record["secret_id"]
-    projects = sorted({name.strip() for name in record["projects"].split(",")})
-    if require_core and not (record.get("komodo_role_id") and record.get("komodo_secret_id")):
-        try:
-            record = provision_core_identity(compose_controller(), device, path, record, version)
-        except HttpStatusError as error:
-            if error.status in {403, 404}:
-                raise ValueError("Configure the managed Komodo AppRole mount and controller policy in OpenBao.") from None
-            raise
-        _, version = bao.fields_with_version(path, *BOOTSTRAP_FIELDS)
+    role_id, secret_id = record.get("role_id"), record.get("secret_id")
+    project_writer = None
     if render_project and render_project not in projects:
         controller = compose_controller()
-        metadata = deployment_kv_path(controller.mount, f"deployments/compose/{device}", metadata=True, layout=layout)
-        try:
-            registered = controller.service.request("LIST", f"/v1/{metadata}", headers=controller.headers,
-                                                    operation="List agent Compose projects")["data"]["keys"]
-        except HttpStatusError as error:
-            if error.status != 404:
-                raise
-            registered = []
-        if render_project in registered:
+        if render_project in registered_projects(controller, device, layout):
             projects = sorted([*projects, render_project])
             validate_projects(projects)
-            controller.patch(path, {"projects": ",".join(projects)}, version=version)
-    validate_projects(projects)
-    port = record.get("docker_api_port", os.environ.get("ONBOARDRR_DOCKER_API_PORT"))
-    if port is not None:
-        if not re.fullmatch(r"[0-9]{1,5}", str(port)) or not 1 <= int(port) <= 65535:
-            raise ValueError("Set a valid Docker API port for the OpenBao Agent.")
-        port = int(port)
-    address = record.get("host_ip")
-    if address is not None:
-        try:
-            if not isinstance(address, str):
-                raise ValueError
-            address = str(IPv4Address(address))
-        except ValueError:
-            raise ValueError("The OpenBao Agent bootstrap host_ip must be an IPv4 address.") from None
-    templates = []
-    legacy_templates = record.get("legacy_templates", {})
-    if (not isinstance(legacy_templates, dict) or not legacy_templates.keys() <= set(projects)
-            or not all(map(valid_template_source, legacy_templates.values()))):
-        raise ValueError("The OpenBao Compose Agent bootstrap record has invalid legacy templates.")
-    for project in projects:
-        path = deployment_kv_path(mount, f"deployments/compose/{device}/{project}", layout=layout)
-        open_record = '{{ with secret "' + path + '" -}}'
-        content = (open_record + '{{ if sprig_hasKey .Data.data "dotenv" }}{{ .Data.data.dotenv }}'
-                   r'{{ else }}{{ printf "# Managed by OpenBao Agent\n" }}{{ end }}'
-                   + COMPOSE_VARIABLES + '{{- end }}')
-        if project in legacy_templates:
-            content = legacy_templates[project]
-            if project == "config" and record.get("compose_config_variables") is True:
-                content += open_record + COMPOSE_VARIABLES + '{{- end }}'
-        elif project == "periphery" and record.get("periphery_cache") is True:
-            path = deployment_kv_path(mount, f"deployments/periphery/{device}", layout=layout)
-            content = '{{ with secret "' + path + '" }}PERIPHERY_PASSKEYS={{ toJSON .Data.data.passkey }}\n{{ end }}'
-        elif project == "onboardrr" and record.get("hostname_cache") is True:
-            path = f"hosts/data/{device}/HOSTNAME"
-            content = '{{ with secret "' + path + '" }}HOSTNAME={{ toJSON .Data.data.value }}\n{{ end }}'
-        if auth_mount == MANAGED_AUTH:
-            content = content.rstrip() + '\n{{ with secret "hosts/data/common/USER" }}USER={{ toJSON .Data.data.value }}\n{{ end }}'
-        templates.append(agent_template(content, f"/cache/{project}.env"))
+            project_writer = controller
+    templates = compose_templates(record, projects, device, mount, layout, auth_mount)
     result = {
         **agent_credentials(url, auth_mount, role_id, secret_id, templates),
         "projects": projects,
@@ -334,10 +312,29 @@ def configured_compose_agent(device, *, ensure=False, require_core=False, render
         "docker_api_port": port,
         "host_ip": address,
     }
-    if legacy_templates:
+    if record.get("legacy_templates"):
         result["uses_legacy_templates"] = True
-    if {"komodo_role_id", "komodo_secret_id", "komodo_common_mount", "komodo_newt_mount",
-        "komodo_auth_mount", "komodo_template"}.intersection(record):
+    if require_core and not (record.get("komodo_role_id") and record.get("komodo_secret_id")):
+        if record.get("komodo_retired") is True:
+            if not ensure:
+                raise ValueError("Select OpenBao Agent setup to replace the retired Komodo identity.")
+            if record.get("komodo_auth_mount") != KOMODO_AUTH:
+                raise ValueError("Review the retired Komodo Agent bootstrap record.")
+        elif any(key in record for key in ("komodo_role_id", "komodo_secret_id", "komodo_secret_id_accessor")):
+            raise ValueError("The Komodo Agent bootstrap identity is incomplete. Review the existing record.")
+        try:
+            issued = provision_core_identity(compose_controller(), device, path, record, version)
+        except HttpStatusError as error:
+            if error.status in {403, 404}:
+                raise ValueError("Configure the managed Komodo AppRole mount and controller policy in OpenBao.") from None
+            raise
+        record, version = bao.fields_with_version(path, *BOOTSTRAP_FIELDS)
+        if record != issued or record.get("retirement_pending"):
+            raise ValueError("The Komodo Agent bootstrap record changed. Retry provisioning.")
+    if record.get("komodo_retired") is not True and {
+        "komodo_role_id", "komodo_secret_id", "komodo_common_mount", "komodo_newt_mount",
+        "komodo_auth_mount", "komodo_template",
+    }.intersection(record):
         komodo_role = record.get("komodo_role_id")
         komodo_mount = record.get("komodo_auth_mount", auth_mount)
         if not isinstance(komodo_mount, str) or not PATH_SEGMENT.fullmatch(komodo_mount):
@@ -374,4 +371,6 @@ def configured_compose_agent(device, *, ensure=False, require_core=False, render
         )
         if "komodo_template" in record:
             result["komodo"]["uses_legacy_template"] = True
+    if project_writer is not None:
+        project_writer.patch(path, {"projects": ",".join(projects)}, version=version)
     return result

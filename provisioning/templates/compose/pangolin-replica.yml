@@ -1,0 +1,90 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  pangolin-sql:
+    cap_drop:
+      - ALL
+    cpus: 0.2
+    healthcheck:
+      interval: 15s
+      retries: 3
+      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 4s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: pangolin
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 80m
+    networks:
+      default:
+        mac_address: ${PANGOLIN_SQL_RELAY_MAC:-}
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/pangolin-logical-relay.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${PANGOLIN_REPLICA_ROOT:?Set the local replica root}/runtime/relay-sql-ca.crt
+        target: /run/database/sql-ca.crt
+        type: bind
+
+  postgres-logical:
+    cpus: 1.25
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        set -eu
+        test -s /home/postgres/pgdata/pgdata/PG_VERSION
+        exec /usr/lib/postgresql/17/bin/postgres -D /home/postgres/pgdata/pgdata \
+          -c cluster_name=pangolin-logical-subscriber -c ssl=on \
+          -c ssl_cert_file=/home/postgres/pgdata/pgdata/logical-server.crt \
+          -c ssl_key_file=/home/postgres/pgdata/pgdata/logical-server.key \
+          -c listen_addresses='*' -c unix_socket_directories=/tmp -c shared_preload_libraries='' \
+          -c wal_level=logical -c max_slot_wal_keep_size=2GB -c shared_buffers=64MB \
+          -c maintenance_work_mem=64MB -c max_wal_size=256MB -c checkpoint_timeout=90s \
+          -c max_connections=35 -c log_statement=none -c log_min_error_statement=panic \
+          -c logging_collector=on -c log_destination=jsonlog -c log_error_verbosity=verbose \
+          -c log_timezone=UTC -c log_filename=pangolin-%a.log -c log_truncate_on_rotation=on \
+          -c log_rotation_age=1d -c log_rotation_size=0
+    healthcheck:
+      interval: 5s
+      retries: 12
+      start_period: 12s
+      test: [CMD, /usr/lib/postgresql/17/bin/pg_isready, -h, /tmp, -U, postgres]
+      timeout: 4s
+    image: docker.io/timescale/timescaledb-ha:pg17.12-ts2.32.1-oss@sha256:173a89c4e2915b2c85daf4394b87210451a3fc83b4a5efa5e89196bc46ce727e
+    labels:
+      docker.stack: pangolin
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 768m
+    memswap_limit: 768m
+    networks:
+      default:
+        mac_address: ${PANGOLIN_DATABASE_MAC:-}
+    restart: always
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=64m,mode=1777
+    user: postgres
+    volumes:
+      - bind:
+          create_host_path: false
+        source: ${PANGOLIN_REPLICA_ROOT:?Set the local replica root}/logical-postgres
+        target: /home/postgres/pgdata
+        type: bind

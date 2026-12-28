@@ -4,21 +4,56 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from subprocess import CompletedProcess
-from unittest.mock import patch
+from subprocess import CompletedProcess, TimeoutExpired
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from onboardrr.__main__ import komodo_client, pangolin_client
 from onboardrr.http_json import HttpStatusError
 from onboardrr.inventory import PROFILE, Inventory
+from onboardrr.linux import prepare_linux, provisioning_directory, run_ssh_probe
 from onboardrr.pangolin import SshIntegration, reference_site
 from onboardrr.retirement import retirement_plan
 from onboardrr.runs import STEPS, Ownership, Resource, ResourceKind, RunStore
-from onboardrr.runtime import load_controller_settings
+from onboardrr.runtime import load_controller_settings, system_environment
 from onboardrr.secrets import OpenBao, configured_openbao, integration_credentials
 
 
 class SecretProviderTest(unittest.TestCase):
+    def test_relative_config_home_cannot_redirect_controller_settings_to_the_working_directory(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = home / ".config/onboardrr/config.toml"
+        path.parent.mkdir(parents=True)
+        path.write_text('openbao_url = "https://bao.example"')
+        with patch.dict(os.environ, {"HOME": str(home), "XDG_CONFIG_HOME": "relative"}, clear=True):
+            load_controller_settings()
+            self.assertEqual(os.environ["ONBOARDRR_BAO_URL"], "https://bao.example")
+
+    def test_controller_rejects_bad_settings_before_loading_any_values(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = directory / "onboardrr/config.toml"
+        path.parent.mkdir()
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(directory)}, clear=True):
+            for setting in (b"@bad", b"\xff", b"42", b'"   "'):
+                path.write_bytes(b'openbao_url="https://bao.example"\nkomodo_url=' + setting)
+                with self.subTest(setting=setting), self.assertRaisesRegex(ValueError, "config.toml"):
+                    load_controller_settings()
+                self.assertNotIn("ONBOARDRR_BAO_URL", os.environ)
+
+    def test_bundled_linux_tools_restore_the_original_libraries_only_for_children(self):
+        for original in (None, "/usr/local/lib", ""):
+            environment = {"LD_LIBRARY_PATH": "/fixture/bundle"}
+            if original is not None:
+                environment["LD_LIBRARY_PATH_ORIG"] = original
+            with (self.subTest(original=original), patch.dict(os.environ, environment, clear=True),
+                  patch.object(sys, "frozen", True, create=True), patch.object(sys, "platform", "linux")):
+                child = system_environment()
+                self.assertEqual(child.get("LD_LIBRARY_PATH"), original)
+                self.assertNotIn("LD_LIBRARY_PATH_ORIG", child)
+                self.assertEqual(dict(os.environ), environment)
+                with patch.object(sys, "platform", "darwin"):
+                    self.assertEqual(system_environment(), environment)
+
     def test_split_layout_routes_data_and_metadata_operations(self):
         bao = OpenBao("https://bao.example", "onboardrr", "fixture-token", layout="split")
         data = {"data": {"data": {"passkey": "fixture"}, "metadata": {"version": 1}}}
@@ -95,7 +130,7 @@ class SecretProviderTest(unittest.TestCase):
             environment = {"XDG_CONFIG_HOME": directory, "ONBOARDRR_BAO_MOUNT": "overridden"}
             with (
                 patch.dict(os.environ, environment, clear=True),
-                patch("onboardrr.__main__.integration_credentials", return_value=("fixture-key", "fixture-secret")),
+                patch("onboardrr.cli_access.integration_credentials", return_value=("fixture-key", "fixture-secret")),
             ):
                 load_controller_settings()
                 self.assertEqual(komodo_client().service.host, "komodo.example")
@@ -112,13 +147,13 @@ class SecretProviderTest(unittest.TestCase):
                                  "override.example")
 
     def test_missing_pangolin_transport_names_the_configuration_before_requesting_secrets(self):
-        with patch.dict(os.environ, {}, clear=True), patch("onboardrr.__main__.integration_credentials") as credentials:
+        with patch.dict(os.environ, {}, clear=True), patch("onboardrr.cli_access.integration_credentials") as credentials:
             with self.assertRaisesRegex(ValueError, "pangolin_ssh_target or pangolin_url"):
                 pangolin_client("zero")
             credentials.assert_not_called()
 
     def test_missing_komodo_url_names_the_configuration_before_requesting_secrets(self):
-        with patch.dict(os.environ, {}, clear=True), patch("onboardrr.__main__.integration_credentials") as credentials:
+        with patch.dict(os.environ, {}, clear=True), patch("onboardrr.cli_access.integration_credentials") as credentials:
             with self.assertRaisesRegex(ValueError, "komodo_url.*ONBOARDRR_KOMODO_URL"):
                 komodo_client()
             credentials.assert_not_called()
@@ -186,9 +221,8 @@ class SecretProviderTest(unittest.TestCase):
             with patch.dict(os.environ, {
                 "ONBOARDRR_BAO_URL": "https://bao.example",
                 "ONBOARDRR_BAO_TOKEN_FILE": str(path),
-            }):
-                with self.assertRaisesRegex(ValueError, "private file"):
-                    configured_openbao()
+            }), self.assertRaisesRegex(ValueError, "private file"):
+                configured_openbao()
 
     def test_pangolin_reference_returns_only_safe_fields(self):
         with patch("onboardrr.pangolin.JsonService.request") as request:
@@ -239,9 +273,99 @@ class RetirementTest(unittest.TestCase):
 
 
 class LinuxPrepareTest(unittest.TestCase):
-    def test_component_limits_ansible_to_its_tasks(self):
-        from onboardrr.linux import prepare_linux
+    def setUp(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.known_hosts = directory / "known hosts"
+        self.known_hosts.touch()
+        self.device = {"name": "lab", "ssh_user": "operator", "ssh_port": 2222, "host": "lab.local"}
 
+    @patch("onboardrr.linux.subprocess.run")
+    def test_ssh_probe_keeps_the_enrolled_name_on_ip_fallback_and_sends_only_stdin(self, run):
+        run.return_value = CompletedProcess([], 0, '{"ready":true}')
+        payload = {"address": "192.0.2.3", "key": "fixture-key"}
+        result = run_ssh_probe(self.device, self.known_hosts, "komodo_host_ip.py",
+                               address="192.0.2.2", payload=payload, privileged=True, timeout=47)
+        self.assertTrue(result["ready"])
+        argv = run.call_args.args[0]
+        self.assertIn("HostKeyAlias=[lab.local]:2222", argv)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(argv[-2], "192.0.2.2")
+        self.assertTrue(argv[-1].startswith("sudo -n -- python3"))
+        self.assertNotIn("fixture-key", " ".join(argv))
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), payload)
+        self.assertEqual(run.call_args.kwargs["timeout"], 47)
+
+    @patch("onboardrr.linux.subprocess.run")
+    def test_ssh_probe_handles_timeouts_invalid_results_and_missing_trust(self, run):
+        for response in (TimeoutExpired("ssh", 1), OSError("fixture-only"),
+                         CompletedProcess([], 0, "fixture-only"), CompletedProcess([], 0, "[]")):
+            run.side_effect = [response]
+            with self.subTest(response=response):
+                with self.assertRaisesRegex(ValueError, "trusted SSH") as error:
+                    run_ssh_probe(self.device, self.known_hosts, "wifi_network.py", address="192.0.2.2")
+                self.assertNotIn("fixture-only", str(error.exception))
+        self.known_hosts.unlink()
+        run.reset_mock()
+        with self.assertRaisesRegex(ValueError, "known_hosts"):
+            run_ssh_probe(self.device, self.known_hosts, "wifi_network.py")
+        run.assert_not_called()
+
+    @patch("onboardrr.linux.run_playbook")
+    def test_apply_supplies_the_architecture_specific_agent_and_docker_credentials(self, playbook):
+        credentials = {"username": "fixture", "password": "fixture-only"}
+        with (patch("onboardrr.ssh.connect") as connect, patch("onboardrr.ssh.command", return_value=(0, b"aarch64\n")),
+              patch("onboardrr.deployment_images.resolve_deployment_images") as images):
+            for check in (True, False):
+                prepare_linux(self.device, self.known_hosts, None, None, None, check=check, system_only=True,
+                              docker_auth=credentials, compose_agent={"host_ip": "192.0.2.2"})
+                variables = playbook.call_args.args[3]
+                if check:
+                    connect.assert_not_called()
+                    self.assertNotIn("onboardrr_docker_auth", variables)
+                    self.assertNotIn("onboardrr_openbao_agent_template", variables)
+            self.assertEqual(variables["onboardrr_docker_auth"], credentials)
+            template = variables["onboardrr_openbao_agent_template"]
+            self.assertIn("openbao-agent-compose", template["services"])
+            images.assert_called_once_with(template, "arm64", "lab")
+
+    @patch("onboardrr.linux.run_playbook")
+    def test_malformed_mount_credentials_stop_the_playbook(self, playbook):
+        bao = Mock()
+        for login in (("bad\nuser", "fixture"), ("operator", "bad\rpassword")):
+            bao.read.return_value = login
+            with self.subTest(login=login), self.assertRaisesRegex(ValueError, "invalid SMB"):
+                prepare_linux(self.device, self.known_hosts, None, None, bao, optional_mounts={"dev": "//nas/dev"})
+        playbook.assert_not_called()
+
+    def test_missing_and_failed_ansible_do_not_report_success(self):
+        with (patch("onboardrr.linux.ssh_destination", return_value="lab.local"),
+              patch("onboardrr.linux.shutil.which", side_effect=[None, "/fixture/ansible-playbook"]),
+              patch("onboardrr.linux.subprocess.run", return_value=CompletedProcess([], 2)) as run):
+            with self.assertRaisesRegex(ValueError, "Install ansible-playbook"):
+                prepare_linux(self.device, self.known_hosts, None, None, None)
+            run.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "prepare.yml.*exit code 2"):
+                prepare_linux(self.device, self.known_hosts, None, None, None, check=False)
+            self.assertNotIn("--check", run.call_args.args[0])
+
+    def test_bundled_playbooks_take_priority_over_source_checkout(self):
+        project = self.known_hosts.parent
+        package = project / "onboardrr"
+        package.mkdir()
+        (project / "provisioning").mkdir()
+        self.assertEqual(provisioning_directory(package), project / "provisioning")
+        (package / "provisioning").mkdir()
+        self.assertEqual(provisioning_directory(package), package / "provisioning")
+
+    def test_nvidia_without_a_package_keeps_the_distribution_default(self):
+        with patch("onboardrr.linux.run_playbook") as run:
+            prepare_linux({**self.device, "profile": "server"}, self.known_hosts, None, None, None,
+                          system_only=True, nvidia=True)
+        variables = run.call_args.args[3]
+        self.assertTrue(variables["onboardrr_nvidia"])
+        self.assertNotIn("onboardrr_nvidia_driver_package", variables)
+
+    def test_component_limits_ansible_to_its_tasks(self):
         device = {"name": "lab", "host": "lab.local", "ssh_port": 22, "ssh_user": "operator"}
         with tempfile.TemporaryDirectory() as directory:
             known_hosts = Path(directory) / "known_hosts"
@@ -256,8 +380,6 @@ class LinuxPrepareTest(unittest.TestCase):
         self.assertEqual(command[command.index("--tags") + 1], "bluetooth")
 
     def test_system_only_skips_mount_credentials_and_sources(self):
-        from onboardrr.linux import prepare_linux
-
         device = {"name": "lab", "ssh_user": "operator"}
         with patch("onboardrr.linux.run_playbook") as run:
             prepare_linux(device, Path("known_hosts"), None, None, None, system_only=True)
@@ -267,10 +389,6 @@ class LinuxPrepareTest(unittest.TestCase):
         self.assertNotIn("onboardrr_smb_password_b64", variables)
 
     def test_server_preparation_passes_selected_mounts_and_options_to_ansible(self):
-        from unittest.mock import Mock
-
-        from onboardrr.linux import prepare_linux
-
         device = {"name": "zero", "ssh_user": "operator", "profile": "server"}
         bao = Mock()
         bao.read.return_value = ("operator", "fixture")
@@ -293,10 +411,9 @@ class LinuxPrepareTest(unittest.TestCase):
         self.assertTrue(variables["onboardrr_vnc"])
 
     def test_invalid_server_settings_are_rejected_before_connecting(self):
-        from onboardrr.linux import prepare_linux
-
         device = {"name": "zero", "ssh_user": "operator", "profile": "server"}
         options = (
+            ({"inotify_instances": 0}, "Inotify"),
             ({"swappiness": 201}, "Swappiness"),
             ({"nvidia_driver_package": "nvidia-driver-580"}, "with a valid NVIDIA"),
             ({"nvidia": True, "nvidia_driver_package": "nvidia-driver=*"}, "with a valid NVIDIA"),
@@ -309,9 +426,6 @@ class LinuxPrepareTest(unittest.TestCase):
 
     def test_uses_one_registered_target_and_passes_secrets_only_on_stdin(self):
         from base64 import b64decode
-        from unittest.mock import Mock
-
-        from onboardrr.linux import prepare_linux
 
         device = {"name": "lab", "host": "lab.local", "ssh_port": 2222, "ssh_user": "operator"}
         bao = Mock()

@@ -46,18 +46,14 @@ case "$1" in
         printf 'home=%s\nuid=%s\ngid=%s\n' "$HOME" "$(id -u)" "$(id -g)"
         ;;
     compose-local)
-        [ -d /share/compose ] || exit 3
         docker="$HOME/.docker"
         target="$docker/compose"
         [ ! -L "$docker" ] || exit 3
         mkdir -p "$docker"
         if [ -L "$target" ]; then
-            [ "$(readlink "$target")" = /share/compose ] || exit 3
+            [ "$(readlink "$target")" = /share/compose ] && [ -d "$target" ] || exit 3
         else
-            if [ -e "$target" ]; then
-                rmdir "$target" || exit 3
-            fi
-            ln -s /share/compose "$target"
+            mkdir -p "$target" || exit 3
         fi
         printf 'ready=yes\n'
         ;;
@@ -131,74 +127,6 @@ case "$1" in
         [ "$(id -u)" = 0 ] && opkg_ready || exit 11
         /opt/bin/opkg update >/dev/null && /opt/bin/opkg install python3 >/dev/null && python_ready || exit 11
         printf 'changed=yes\n'
-        ;;
-    stage-monitoring)
-        umask 077
-        project=${3:-onboardrr-monitoring}
-        case "$project" in onboardrr-monitoring|onboardrr-monitoring-beszel-agent|onboardrr-monitoring-node-exporter|onboardrr-monitoring-docker-telemetry) ;; *) exit 8 ;; esac
-        for path in "$HOME/.config" "$HOME/.config/onboardrr" "$HOME/.config/onboardrr/monitoring"; do
-            [ ! -L "$path" ] && { [ ! -e "$path" ] || [ -d "$path" ]; } || exit 8
-            [ -d "$path" ] || mkdir "$path"
-        done
-        directory="$HOME/.config/onboardrr/monitoring"
-        compose="$directory/compose.json"
-        if [ "$project" != onboardrr-monitoring ]; then
-            compose="$directory/$project.json"
-        fi
-        [ ! -L "$compose" ] && { [ ! -e "$compose" ] || [ -f "$compose" ]; } || exit 8
-        [ -f "$compose" ] || [ "$2" = new ] || exit 8
-        staged=$(mktemp "$directory/.onboardrr-compose.XXXXXX")
-        trap 'rm -f "$staged"' EXIT
-        cat > "$staged"
-        if [ -f "$compose" ]; then
-            cmp -s "$compose" "$staged" || exit 8
-        else
-            ln "$staged" "$compose" || exit 8
-        fi
-        printf 'compose=%s\n' "$compose"
-        ;;
-    start-monitoring)
-        compose="$2"
-        project=${3:-onboardrr-monitoring}
-        case "$project:$compose" in
-            onboardrr-monitoring:/*/.config/onboardrr/monitoring/compose.json) ;;
-            onboardrr-monitoring-beszel-agent:/*/.config/onboardrr/monitoring/onboardrr-monitoring-beszel-agent.json|\
-            onboardrr-monitoring-node-exporter:/*/.config/onboardrr/monitoring/onboardrr-monitoring-node-exporter.json|\
-            onboardrr-monitoring-docker-telemetry:/*/.config/onboardrr/monitoring/onboardrr-monitoring-docker-telemetry.json) ;;
-            *) exit 8 ;;
-        esac
-        [ -f "$compose" ] && [ ! -L "$compose" ] || exit 8
-        path=$(/sbin/getcfg container-station Install_Path -d '' -f /etc/config/qpkg.conf)
-        docker="$path/bin/docker"
-        [ -n "$path" ] && [ -x "$docker" ] || exit 3
-        unset DOCKER_CONTEXT DOCKER_HOST COMPOSE_FILE COMPOSE_PROJECT_NAME
-        set --
-        if [ "$project" != onboardrr-monitoring ]; then
-            service=${project#onboardrr-monitoring-}
-            legacy=$( "$docker" --host unix:///var/run/docker.sock ps --all --quiet \
-                --filter label=com.docker.compose.project=onboardrr-monitoring \
-                --filter "label=com.docker.compose.service=$service") || exit 3
-            if [ -n "$legacy" ]; then
-                compose="${compose%/*}/compose.json"
-                [ -f "$compose" ] && [ ! -L "$compose" ] || exit 8
-                project=onboardrr-monitoring
-                set -- "$service"
-            fi
-        fi
-        containers=$("$docker" --host unix:///var/run/docker.sock ps --all --quiet \
-            --filter "label=com.docker.compose.project=$project") || exit 3
-        for container in $containers; do
-            owner=$("$docker" --host unix:///var/run/docker.sock inspect --format \
-                '{{ index .Config.Labels "com.docker.compose.project.config_files" }}' "$container") || exit 3
-            [ "$owner" = "$compose" ] || exit 8
-        done
-        if "$docker" compose version --short >/dev/null 2>&1; then
-            "$docker" --host unix:///var/run/docker.sock compose -p "$project" -f "$compose" \
-                up --detach --no-recreate "$@" >/dev/null
-        else
-            DOCKER_HOST=unix:///var/run/docker.sock "$path/bin/docker-compose" -p "$project" -f "$compose" \
-                up --detach --no-recreate "$@" >/dev/null
-        fi
         ;;
     apply)
         umask 077

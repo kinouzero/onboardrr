@@ -2,9 +2,10 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from onboardrr.inventory import Inventory, PROFILE
+from onboardrr import ssh
+from onboardrr.inventory import NAS_PROFILE, PROFILE, Inventory
 from onboardrr.remote.install_key import install, remove
 from onboardrr.runs import Ownership, Resource, ResourceKind, RunStore
 from onboardrr.ssh_retirement import retire_key
@@ -46,8 +47,6 @@ class AuthorizedKeyRemovalTest(unittest.TestCase):
     def test_restores_key_if_independent_fallback_recheck_fails(
         self, load, fingerprint, agent, connect, command, verify, restore,
     ):
-        from unittest.mock import Mock
-
         enrolled = Mock()
         enrolled.asbytes.return_value = b"enrolled"
         enrolled.get_name.return_value = "ssh-ed25519"
@@ -67,3 +66,75 @@ class AuthorizedKeyRemovalTest(unittest.TestCase):
         verify.assert_called_once_with(device, "known", "fallback-agent")
         restore.assert_called_once_with("fallback-channel", "install_key.py",
                                         self.key.encode(), entware=False)
+
+
+class FallbackIdentityTest(unittest.TestCase):
+    def setUp(self):
+        self.database = Path(self.enterContext(TemporaryDirectory())) / "inventory.sqlite3"
+        self.device = Inventory(self.database).add("lab", "lab.example", "operator", 22, NAS_PROFILE)
+        enrolled = Mock()
+        enrolled.asbytes.return_value = b"enrolled"
+        enrolled.get_name.return_value = "ssh-ed25519"
+        enrolled.get_base64.return_value = "fixture-managed-key"
+        self.fallback = Mock()
+        self.fallback.asbytes.return_value = b"fallback"
+        self.enterContext(patch.object(ssh, "load_public_key", side_effect={"enrolled": enrolled, "fallback": self.fallback}.get))
+        self.enterContext(patch.object(ssh, "agent_identity", return_value=nullcontext("fallback-agent")))
+        self.connect = self.enterContext(patch.object(ssh, "connect", return_value=nullcontext("channel")))
+        self.command = self.enterContext(patch.object(ssh, "command"))
+        self.verify = self.enterContext(patch.object(ssh, "verify_key"))
+        self.restore = self.enterContext(patch.object(ssh, "script"))
+        self.runs = RunStore(self.database)
+        self.run_id = self.runs.open("lab")["id"]
+        self.resource = Resource(ResourceKind.SSH_KEY, ssh.fingerprint(enrolled), Ownership.CREATED)
+
+    def retire(self, *, apply=True):
+        return retire_key(self.database, self.device, "known", "enrolled", "fallback", apply=apply)
+
+    def test_requires_an_owned_key_and_a_distinct_fallback_before_login(self):
+        with self.assertRaisesRegex(ValueError, "not recorded"):
+            self.retire()
+        self.runs.record_resource(self.run_id, "ssh", self.resource)
+        self.fallback.asbytes.return_value = b"enrolled"
+        with self.assertRaisesRegex(ValueError, "must differ"):
+            self.retire()
+        self.connect.assert_not_called()
+
+    def test_preview_and_failed_fallback_never_remove_the_key(self):
+        self.runs.record_resource(self.run_id, "ssh", self.resource)
+        self.command.side_effect = [(0, b""), (1, b"")]
+        self.assertTrue(self.retire(apply=False)["fallback_verified"])
+        with self.assertRaisesRegex(ValueError, "verification command"):
+            self.retire()
+        self.assertEqual([call.args for call in self.command.call_args_list], [("channel", "true")] * 2)
+        self.restore.assert_not_called()
+
+    def test_nas_removal_and_retry_recheck_access_and_reject_unexpected_responses(self):
+        self.runs.record_resource(self.run_id, "ssh", self.resource)
+        for result in ("removed", "absent", "unexpected"):
+            with self.subTest(result=result):
+                self.command.side_effect = [(0, b""), (0, result.encode())]
+                self.verify.reset_mock()
+                if result == "unexpected":
+                    with self.assertRaisesRegex(ValueError, "safely removed"):
+                        self.retire()
+                    self.verify.assert_not_called()
+                else:
+                    self.assertEqual(self.retire()["status"], result)
+                    self.verify.assert_called_once_with(self.device, "known", "fallback-agent")
+                _, command, payload = self.command.call_args.args
+                self.assertIn("/opt/bin", command)
+                self.assertEqual(payload, b"ssh-ed25519 fixture-managed-key")
+        self.restore.assert_not_called()
+
+    def test_failed_fallback_does_not_restore_an_absent_key_or_claim_unconfirmed_recovery(self):
+        self.runs.record_resource(self.run_id, "ssh", self.resource)
+        self.verify.side_effect = ValueError("fallback failed")
+        self.command.side_effect = [(0, b""), (0, b"absent"), (0, b""), (0, b"removed")]
+        with self.assertRaisesRegex(ValueError, "fallback failed"):
+            self.retire()
+        self.restore.assert_not_called()
+        self.restore.return_value = b"unknown"
+        with self.assertRaisesRegex(ValueError, "could not be restored"):
+            self.retire()
+        self.restore.assert_called_once_with("channel", "install_key.py", b"ssh-ed25519 fixture-managed-key", entware=True)

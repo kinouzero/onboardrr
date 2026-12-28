@@ -1,0 +1,46 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME:?Set the existing host network}
+
+services:
+  komodo-recovery-receive:
+    cap_drop:
+      - ALL
+    command:
+      - python3
+      - /usr/local/libexec/komodo-recovery.py
+      - receive
+      - /run/komodo-recovery/receive.json
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD, python3, -c, 'import socket; socket.create_connection((''127.0.0.1'', 19624), 3).close()']
+      timeout: 5s
+    image: python:3.13-alpine@sha256:9ef1a599f863231c3d91e941389bfdc4a2d6070557243d54df1a4e57015b960e
+    init: true
+    labels:
+      docker.stack: network
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 96m
+    networks:
+      - default
+    ports:
+      - ${KOMODO_RECOVERY_LAN_IP:?Set the Pi LAN address}:19624:19624
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: ${KOMODO_RECOVERY_UID:?Set the SSD owner UID}:${KOMODO_RECOVERY_GID:?Set the SSD owner GID}
+    volumes:
+      - ${KOMODO_RECOVERY_SOURCE_DIR:?Set the recovery source directory}/komodo-recovery.py:/usr/local/libexec/komodo-recovery.py:ro
+      - ${KOMODO_RECOVERY_CONFIG_DIR:?Set the OpenBao-rendered recovery inputs}:/run/komodo-recovery:ro
+      - ${KOMODO_RECOVERY_INGRESS_DIR:?Set the Komodo TLS directory}/dynamic:/ingress/dynamic:ro
+      - ${KOMODO_RECOVERY_INGRESS_DIR}/tls:/ingress/tls:ro
+      - type: bind
+        source: ${KOMODO_RECOVERY_SSD_DIR:?Set the existing Pi SSD recovery directory}
+        target: /recovery
+        bind:
+          create_host_path: false

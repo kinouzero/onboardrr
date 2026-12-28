@@ -3,13 +3,12 @@
 import asyncio
 import subprocess
 import sys
-
-from textual.binding import Binding
-from textual.theme import Theme
-from textual.widgets import Label
+from typing import ClassVar
 
 from terminal_preview import TerminalPreview
-
+from textual.binding import Binding, BindingType
+from textual.theme import Theme
+from textual.widgets import Label
 
 STYLES = (
     ("ocean", "Ocean", Theme(
@@ -42,7 +41,7 @@ def macos_style() -> int | None:
     try:
         result = subprocess.run(
             ["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
-            capture_output=True, text=True, timeout=1,
+            check=False, capture_output=True, text=True, timeout=1,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -55,7 +54,7 @@ def macos_style() -> int | None:
 
 class StyleGallery(TerminalPreview):
     TITLE = "Onboardrr · Style gallery"
-    BINDINGS = [
+    BINDINGS: ClassVar[list[BindingType]] = [
         Binding("0", "use_system_style", "System"),
         Binding("1", "choose_style(0)", "Ocean"),
         Binding("2", "choose_style(1)", "Graphite"),

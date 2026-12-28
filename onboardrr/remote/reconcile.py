@@ -8,20 +8,33 @@ import re
 import subprocess
 import sys
 from base64 import b64encode
-from ipaddress import ip_address
+from copy import deepcopy
+from ipaddress import IPv4Address, ip_address
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 
+def docker_environment():
+    environment = os.environ.copy()
+    for key in ("DOCKER_CONTEXT", "COMPOSE_PROJECT_NAME", "COMPOSE_FILE"):
+        environment.pop(key, None)
+    environment["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    environment["COMPOSE_REMOVE_ORPHANS"] = "false"
+    return environment
+
+
 def output(*args):
-    return subprocess.check_output(args, stderr=subprocess.DEVNULL, timeout=8, text=True).strip()
+    env = docker_environment() if args[0] == "docker" else None
+    return subprocess.check_output(args, env=env, stderr=subprocess.DEVNULL, timeout=8, text=True).strip()
 
 
 def mount_matches(path, source, fstype, extra=()):
     result = json.loads(output(
         "findmnt", "--json", "--mountpoint", str(path), "--output", "SOURCE,FSTYPE", *extra,
-    ))["filesystems"]
-    return len(result) == 1 and (result[0]["source"], result[0]["fstype"]) == (source, fstype)
+    ))
+    filesystems = result.get("filesystems") if isinstance(result, dict) else None
+    return (bool(source) and isinstance(filesystems, list) and len(filesystems) == 1 and isinstance(filesystems[0], dict)
+            and (filesystems[0].get("source"), filesystems[0].get("fstype")) == (source, fstype))
 
 
 def write_once(path, content):
@@ -68,8 +81,8 @@ def nas_storage(request, *, create=False, share=Path("/share/docker")):
 def check_nas_mounts(request, data):
     compose = Path.home() / ".docker/compose"
     if request["local_storage"]:
-        if not compose.is_symlink() or compose.resolve() != Path("/share/compose").resolve():
-            raise ValueError("Link the primary NAS Compose workspace to its local share.")
+        if compose.is_symlink() and compose.resolve() != Path("/share/compose").resolve():
+            raise ValueError("The primary NAS Compose workspace points outside its local share.")
         return
     mounted = {}
     for line in Path("/proc/self/mounts").read_text().splitlines():
@@ -81,20 +94,14 @@ def check_nas_mounts(request, data):
         raise ValueError(f"Mount the primary NAS share at {data} before starting Periphery.")
 
 
-def periphery_labels(name, core_url, docker_endpoint=None, *, kuma_local=False):
-    labels = {
-        "docker.stack": "komodo", "komodo.skip": "",
-        "homepage.href": core_url, "homepage.group": f"Docker {name}",
-        "homepage.icon": "sh-komodo", "homepage.name": "komodo-agent",
-        "wud.display.icon": "sh-komodo", "wud.display.name": "komodo-agent",
-        "wud.link.template": "https://github.com/moghtech/komodo/releases",
-        "wud.tag.include": r"^\d+\.\d+\.\d+$$",
-    }
-    if kuma_local:
-        labels["kuma.__docker"] = f'"{name}", "socket", "/var/run/docker.sock"'
-    elif docker_endpoint:
-        labels["kuma.__docker"] = f'"{name}", "tcp", "{docker_endpoint}"'
-    return labels
+def resolve_data_target(service, data):
+    changed = False
+    for mount in service.get("volumes", []):
+        if (isinstance(mount, dict) and mount.get("type") == "volume"
+                and mount.get("target") == "${KOMODO_PERIPHERY_ROOT_DIRECTORY}"):
+            mount["target"] = str(data)
+            changed = True
+    return changed
 
 
 def recover_outbound(request):
@@ -108,7 +115,8 @@ def recover_outbound(request):
     nas = request.get("nas") is True
     data_mount = f"{data}:{data}"
     volumes = {}
-    if nas:
+    local_mode = request.get("local_mode", False)
+    if not local_mode and nas:
         data = nas_storage(request)
         check_nas_mounts(request, data)
         if request["local_storage"]:
@@ -120,53 +128,81 @@ def recover_outbound(request):
             volumes = {"onboardrr-periphery-data": {"driver": "local", "driver_opts": {
                 "type": "nfs", "o": f"addr={host},nfsvers=4,rw", "device": f":/{export}",
             }}}
-    else:
-        if not all(mount_matches(data, request["nfs_source"], "nfs4", extra) for extra in ((), ("--fstab",))):
-            raise ValueError("The expected Periphery NFS mount must be active and persistent.")
+    elif not local_mode and not all(
+        mount_matches(data, request["nfs_source"], "nfs4", extra) for extra in ((), ("--fstab",))
+    ):
+        raise ValueError("The expected Periphery NFS mount must be active and persistent.")
     output("docker", "version", "--format", "{{.Server.Version}}")
     output("docker", "compose", "version", "--short")
 
     root = home / ".config" / "onboardrr" / "periphery"
     keys = root / "keys"
-    private_key = keys / "periphery.key"
     project_directory = compose_mount
     compose = project_directory / "compose.komodo.yml"
-    if not all(operator_directory(path) for path in (home / ".config", root.parent, root, keys)):
+    archived = project_directory / ".compose.komodo.yml.before-baseline"
+    agent_source = compose if compose.exists() else archived
+    containers = output("docker", "ps", "-aq", "--filter", "name=^/komodo-agent$").split()
+    if len(containers) > 1:
+        raise ValueError("Multiple containers match the Periphery service.")
+    installed_local = False
+    if local_mode and containers:
+        attached = json.loads(output("docker", "inspect", "--format", "{{json .Mounts}}", containers[0]))
+        data_mounts = [mount for mount in attached if mount.get("Destination") == str(data)]
+        if (len(data_mounts) != 1 or data_mounts[0].get("Type") != "volume"
+                or data_mounts[0].get("Name") != f"{name}_periphery_data"):
+            raise ValueError("The Periphery data volume does not match the expected local deployment.")
+        volume, = json.loads(output("docker", "volume", "inspect", f"{name}_periphery_data"))
+        if volume.get("Driver") != "local" or volume.get("Options"):
+            raise ValueError("The Periphery data volume must use local Docker storage.")
+        installed_local = True
+        key_mounts = [mount for mount in attached if mount.get("Destination") == "/config/keys"]
+        allowed_keys = {str(keys), str(home / ".config/docker/komodo-periphery-keys")}
+        if (len(key_mounts) != 1 or key_mounts[0].get("Type") != "bind"
+                or key_mounts[0].get("Source") not in allowed_keys):
+            raise ValueError("The Periphery key mount does not match the expected local deployment.")
+        keys = Path(key_mounts[0]["Source"])
+    private_key = keys / "periphery.key"
+    key_directories = (home / ".config", root.parent, root, keys) if keys.parent == root else (
+        home / ".config", keys.parent, keys
+    )
+    if not all(operator_directory(path) for path in key_directories):
         raise ValueError("The local Periphery directory is unsafe.")
-    if not operator_directory(project_directory) and not (nas and request["local_storage"]):
+    linked_primary = (nas and request["local_storage"] and project_directory.is_symlink()
+                      and project_directory.resolve() == Path("/share/compose").resolve())
+    if project_directory.parent.is_symlink() or not (linked_primary or operator_directory(project_directory)):
         raise ValueError("The local Periphery Compose directory is unsafe.")
-    for path in (private_key, compose):
+    for path in (private_key, compose, archived):
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_uid != os.getuid()
                                                    or path.stat().st_mode & 0o077)):
             raise ValueError("The local Periphery files must be private and owned by the operator.")
 
-    image = f'ghcr.io/moghtech/komodo-periphery:{request["version"]}'
-    agent_environment = {
-        "PERIPHERY_CORE_ADDRESS": request["core_url"], "PERIPHERY_CONNECT_AS": name,
-        "PERIPHERY_CORE_PUBLIC_KEYS": request["core_public_key"],
-        "PERIPHERY_PRIVATE_KEY": "file:/config/keys/periphery.key",
-        "PERIPHERY_SERVER_ENABLED": "false", "PERIPHERY_ROOT_DIRECTORY": str(data),
-    }
-    configuration = {
-        "name": "komodo",
-        "services": {"komodo-agent": {
-            "image": image, "container_name": "komodo-agent", "init": True, "restart": "unless-stopped",
-            "environment": agent_environment,
-            "labels": periphery_labels(name, request["core_url"], request.get("docker_endpoint"),
-                                       kuma_local=request.get("kuma_local", False)),
-            "volumes": [f"{keys}:/config/keys", data_mount, "/var/run/docker.sock:/var/run/docker.sock",
-                        "/etc/localtime:/etc/localtime:ro", "/proc:/proc"],
-        }},
-        "networks": {"default": {"name": name, "external": True}},
-    }
+    configuration = deepcopy(request["compose"])
+    service = configuration["services"]["komodo-agent"]
+    image = service["image"]
+    agent_environment = service["environment"]
+    agent_environment["PERIPHERY_ROOT_DIRECTORY"] = str(data)
+    service["volumes"] = [
+        data_mount if mount == "${PERIPHERY_DATA_MOUNT}" else
+        mount.replace("${PERIPHERY_KEYS_DIR}", str(keys)) if isinstance(mount, str) else mount
+        for mount in service["volumes"]
+    ]
+    resolve_data_target(service, data)
+    labels = service["labels"]
+    if address := request.get("docker_host_ip"):
+        labels["kuma.__docker"] = ", ".join(json.dumps(item) for item in (name, str(IPv4Address(address))))
+    else:
+        labels.pop("kuma.__docker", None)
     if volumes:
         configuration["volumes"] = volumes
     current_labels = None
-    if compose.exists():
-        existing = json.loads(compose.read_text()) if compose.stat().st_size <= 1048576 else {}
+    if agent_source.exists() and not installed_local:
+        existing = json.loads(agent_source.read_text()) if agent_source.stat().st_size <= 1048576 else {}
         existing_service = existing.get("services", {}).get("komodo-agent", {})
+        repair_target = resolve_data_target(existing_service, data)
         expected_labels = configuration["services"]["komodo-agent"]["labels"]
         current_labels = existing_service.get("labels", {})
+        if existing_service.get("restart") == "unless-stopped" and service.get("restart") == "always":
+            service["restart"] = "unless-stopped"
         existing_service["labels"] = expected_labels
         if "dns" in existing_service:
             dns = existing_service["dns"]
@@ -175,16 +211,19 @@ def recover_outbound(request):
             configuration["services"]["komodo-agent"]["dns"] = dns
         if existing != configuration or not isinstance(current_labels, dict):
             raise ValueError("The existing local Periphery Compose configuration differs from the expected setup.")
+        if repair_target and action == "start":
+            raise ValueError("Run the Periphery stage again to resolve its storage target before startup.")
 
-    containers = output("docker", "ps", "-aq", "--filter", "name=^/komodo-agent$").split()
     running = False
     if containers:
         labels = json.loads(output("docker", "inspect", "--format", "{{json .Config.Labels}}", *containers))
         recorded_path = labels.get("com.docker.compose.project.config_files")
-        if (not compose.is_file() or not private_key.is_file()
-                or labels.get("com.docker.compose.project") != "komodo"
+        project = labels.get("com.docker.compose.project")
+        baseline = compose.with_name("compose.baseline.yml")
+        managed_source = ((project == "komodo" and recorded_path == str(compose))
+                          or (project == "baseline" and recorded_path == str(baseline) and baseline.is_file()))
+        if ((not agent_source.is_file() and not installed_local) or not private_key.is_file() or not managed_source
                 or labels.get("com.docker.compose.service") != "komodo-agent"
-                or recorded_path != str(compose)
                 or output("docker", "inspect", "--format", "{{.Config.Image}}", containers[0]) != image
                 or json.loads(output("docker", "inspect", "--format", "{{json .HostConfig.PortBindings}}", containers[0]))):
             raise ValueError("An existing container does not match the expected outbound Periphery deployment.")
@@ -202,16 +241,18 @@ def recover_outbound(request):
                              network_id) != "bridge local":
         raise ValueError("The device Docker network is not a local bridge.")
     if action == "stage":
-        if nas and request["local_storage"]:
+        if nas and request["local_storage"] and not local_mode:
             nas_storage(request, create=True)
         keys.mkdir(parents=True, mode=0o700, exist_ok=True)
         if not private_key.exists():
             generated = subprocess.check_output(["openssl", "genpkey", "-algorithm", "X25519"], timeout=8)
             write_once(private_key, generated)
-        if not compose.exists():
+        if not compose.exists() and not installed_local and not (containers and project == "baseline"):
             project_directory.mkdir(parents=True, mode=0o700, exist_ok=True)
             write_once(compose, json.dumps(configuration, indent=2).encode() + b"\n")
-        elif current_labels.get("kuma.__docker") != expected_labels.get("kuma.__docker"):
+        elif compose.exists() and current_labels is not None and (
+            repair_target or current_labels.get("kuma.__docker") != expected_labels.get("kuma.__docker")
+        ):
             if "kuma.__docker" in expected_labels:
                 current_labels["kuma.__docker"] = expected_labels["kuma.__docker"]
             existing_service["labels"] = current_labels
@@ -231,11 +272,13 @@ def recover_outbound(request):
         der = subprocess.check_output(["openssl", "pkey", "-in", str(private_key), "-pubout", "-outform", "DER"], timeout=8)
         public_key = b64encode(der).decode()
     if action == "start" and not running:
-        if nas and not data.is_dir():
+        if nas and not local_mode and not data.is_dir():
             raise ValueError("The local Periphery data directory has not been prepared.")
-        if public_key != request["agent_public_key"] or not network_id or not compose.is_file():
+        if public_key != request["agent_public_key"] or not network_id or (not agent_source.is_file() and not installed_local):
             raise ValueError("The staged outbound deployment changed before startup.")
-        subprocess.run(["docker", "compose", "-f", str(compose), "up", "-d"], timeout=480,
+        command = (["docker", "start", containers[0]] if containers and (installed_local or project == "baseline")
+                   else ["docker", "compose", "-f", str(compose), "up", "-d"])
+        subprocess.run(command, env=docker_environment(), timeout=480,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         running = output("docker", "inspect", "--format", "{{.State.Running}}", "komodo-agent") == "true"
     owned_network = None
@@ -253,17 +296,23 @@ def inspect(request):
     compose_mount = Path.home() / ".docker" / "compose"
     compose = compose_mount / "compose.komodo.yml"
     if request["periphery"]:
-        if request.get("nas") is True:
+        if request.get("nas") is True and not request.get("local_mode"):
             check_nas_mounts(request, nas_storage(request))
-        ids = output("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=komodo",
-                     "--filter", "label=com.docker.compose.service=komodo-agent").split()
-        if len(ids) != 1:
+        # A conflicting container without Compose labels is not an absent agent.
+        columns = ["{{.ID}}", '{{.Label "com.docker.compose.service"}}', '{{.Label "com.docker.compose.project"}}',
+                   '{{.Label "com.docker.compose.project.config_files"}}']
+        rows = output("docker", "ps", "--filter", "name=^/komodo-agent$", "--format", "\t".join(columns)).splitlines()
+        if not rows and request.get("local_mode"):
+            return {"ready": False, "periphery_absent": True}
+        if len(rows) != 1 or len(fields := rows[0].split("\t")) != 4 or fields[1] != "komodo-agent":
             return {"ready": False}
-        files = output(
-            "docker", "inspect", "--format",
-            '{{index .Config.Labels "com.docker.compose.project.config_files"}}', ids[0],
-        )
-        return {"ready": str(compose) in files.split(",")}
+        _, _, project, files = fields
+        source = {"baseline": compose.with_name("compose.baseline.yml"), "komodo": compose}.get(project)
+        return {"ready": bool(source and str(source) in files.split(","))}
+    if request.get("local_mode"):
+        ready = bool(output("docker", "version", "--format", "{{.Server.Version}}")
+                     and output("docker", "compose", "version", "--short"))
+        return {"ready": ready}
     if request.get("nas") is True:
         check_nas_mounts(request, nas_storage(request))
         ready = bool(output("docker", "version", "--format", "{{.Server.Version}}")

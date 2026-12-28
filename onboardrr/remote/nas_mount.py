@@ -11,7 +11,6 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
-
 ROOT = Path("/etc/config/onboardrr")
 CRONTAB = Path("/etc/config/crontab")
 QTS_CRONTAB = "/usr/bin/crontab"
@@ -90,15 +89,19 @@ def mount_shares(config, *, docker=Path("/share/docker")):
     pending = []
     current = mount_table()
     for target, source, types in entries:
-        existing = current.get(target.resolve())
+        resolved = target.resolve()
+        existing = current.get(resolved)
         if existing and existing[0] in types and existing[1] == source:
             continue
         if existing or any(target.iterdir()):
             raise ValueError(f"QTS will not hide existing content or replace a different mount at {target}.")
-        pending.append((target, source, types))
+        pending.append((target, resolved, source, types))
     mounted = []
     try:
-        for target, source, types in pending:
+        for target, resolved, source, types in pending:
+            # Mounting an earlier share can take long enough for this target to change.
+            if target.resolve() != resolved or resolved in mount_table() or any(target.iterdir()):
+                raise ValueError(f"QTS mount target changed during setup at {target}.")
             if "cifs" in types:
                 with NamedTemporaryFile(mode="w", dir=ROOT) as credentials:
                     credentials.write(f"username={user}\npassword={password}\n")
@@ -107,15 +110,18 @@ def mount_shares(config, *, docker=Path("/share/docker")):
                     run(["mount.cifs", source, str(target), "-o", options])
             else:
                 run(["mount", "-t", "nfs", "-o", "nfsvers=4,rw", source, str(target)])
-            mounted.append(target)
-            existing = mount_table().get(target.resolve())
-            if not existing or existing[0] not in types or existing[1] != source:
+            mounted.append((target, resolved, source, types))
+            existing = mount_table().get(resolved)
+            if target.resolve() != resolved or not existing or existing[0] not in types or existing[1] != source:
                 raise ValueError(f"QTS did not confirm the expected mount at {target}.")
     except (OSError, ValueError):
-        for target in reversed(mounted):
+        for target, resolved, source, types in reversed(mounted):
             try:
-                run(["umount", str(target)])
-            except ValueError:
+                # Another process may have replaced the share since our mount.
+                existing = mount_table().get(resolved)
+                if target.resolve() == resolved and existing and existing[0] in types and existing[1] == source:
+                    run(["umount", str(target)])
+            except (OSError, ValueError):
                 pass
         raise
 
@@ -155,7 +161,7 @@ def atomic_write(path, contents, mode, *, expected=None):
 
 
 def recovery_is_scheduled():
-    active = subprocess.run([QTS_CRONTAB, "-l"], capture_output=True, text=True, timeout=10)
+    active = subprocess.run([QTS_CRONTAB, "-l"], capture_output=True, text=True, timeout=10, check=False)
     return active.returncode == 0 and active.stdout.splitlines().count(SCHEDULE) == 1
 
 

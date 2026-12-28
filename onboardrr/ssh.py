@@ -2,6 +2,7 @@
 
 import base64
 import binascii
+import errno
 import hashlib
 import json
 import shlex
@@ -15,8 +16,9 @@ import paramiko
 from .host_resolution import openssh_destination
 from .inventory import NAS_PROFILE, SERVER_PROFILE
 from .runs import Failure, Ownership, Resource, ResourceKind
+from .secrets import stored_host_ipv4
+from .stacks import validate_lan_address
 from .storage import device_lock
-
 
 REMOTE = Path(__file__).with_name("remote")
 TIMEOUT = 25
@@ -35,7 +37,7 @@ def load_public_key(path):
         algorithm = fields[0].decode("ascii")
         data = base64.b64decode(fields[1], validate=True)
         parsed = paramiko.PKey.from_type_string(algorithm, data)
-    except (ValueError, binascii.Error, paramiko.SSHException) as error:
+    except (ValueError, binascii.Error, paramiko.SSHException, paramiko.UnknownKeyType) as error:
         raise ValueError("Expected a supported OpenSSH public key.") from error
     if parsed.get_name() != algorithm or parsed.asbytes() != data:
         raise ValueError("Invalid OpenSSH public key.")
@@ -51,6 +53,36 @@ class SSHAuthenticationError(ValueError):
     """The trusted SSH server rejected the selected authentication method."""
 
 
+def _fallback_destination(device):
+    host, name = device["host"], device.get("name")
+    destination = openssh_destination(host)
+    if destination or not name or host != f"{name}.local":
+        return destination
+    address = stored_host_ipv4(name)
+    if address is not None:
+        try:
+            validate_lan_address(address)
+        except ValueError:
+            raise ValueError(f"SSH fallback requires a private LAN IPv4 address in hosts/{name}/IP.") from None
+    return address
+
+
+def _connect_socket(device):
+    port = device["ssh_port"]
+    try:
+        return socket.create_connection((device["host"], port), timeout=8)
+    except OSError as error:
+        if not isinstance(error, (socket.gaierror, TimeoutError, ConnectionRefusedError)) and error.errno not in {
+            errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ENETDOWN, errno.EHOSTDOWN,
+            errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT,
+        }:
+            raise
+        destination = _fallback_destination(device)
+        if not destination:
+            raise
+    return socket.create_connection((destination, port), timeout=8)
+
+
 @contextmanager
 def connect(device, known_hosts, *, password=None, key=None):
     host, port = device["host"], device["ssh_port"]
@@ -63,15 +95,9 @@ def connect(device, known_hosts, *, password=None, key=None):
         client.load_host_keys(str(known_hosts))
         client.set_missing_host_key_policy(paramiko.RejectPolicy())
         try:
-            try:
-                client.connect(host, **options)
-            except socket.gaierror:
-                destination = openssh_destination(host)
-                if not destination:
-                    raise
-                # Keep the inventory hostname for host-key validation.
-                peer = connections.enter_context(socket.create_connection((destination, port), timeout=8))
-                client.connect(host, sock=peer, **options)
+            # Only TCP can fall back. Authenticate once against the original host and port.
+            peer = connections.enter_context(_connect_socket(device))
+            client.connect(host, sock=peer, **options)
         except paramiko.BadHostKeyException as error:
             raise ValueError("SSH host key does not match the trusted known_hosts entry.") from error
         except paramiko.AuthenticationException as error:
@@ -83,7 +109,10 @@ def connect(device, known_hosts, *, password=None, key=None):
 
 def command(client, command_line, payload=b"", *, timeout=TIMEOUT, max_output=MAX_OUTPUT):
     try:
-        with client.get_transport().open_session(timeout=8) as channel:
+        transport = client.get_transport()
+        if transport is None:
+            raise ValueError("SSH command could not complete. The connection is closed.")
+        with transport.open_session(timeout=8) as channel:
             channel.settimeout(8)
             channel.exec_command(command_line)
             if payload:
@@ -119,6 +148,16 @@ def script(client, name, payload, *, timeout=TIMEOUT, entware=False, max_output=
 def inspect(client, device, hosts, password, public_key):
     endpoints = {name: (hosts[name], ports) for name, ports in SERVICE_PORTS.items()}
     facts = json.loads(script(client, "preflight.py", json.dumps(endpoints).encode()))
+    if (not isinstance(facts, dict) or type(facts.get("uid")) is not int or facts["uid"] < 0
+            or not isinstance(facts.get("os"), dict)
+            or not all(isinstance(value, str) for value in facts["os"].values())
+            or not isinstance(facts.get("architecture"), str)
+            or not isinstance(facts.get("services"), dict)):
+        raise ValueError("The host returned an invalid SSH preflight report.")
+    for service in SERVICE_PORTS:
+        checks = facts["services"].get(service)
+        if service not in facts["services"] or (checks is not None and not isinstance(checks, dict)):
+            raise ValueError("The host returned invalid SSH preflight service checks.")
     blockers = []
     operating_system = facts["os"]
     identity = (operating_system.get("ID"), operating_system.get("VERSION_CODENAME"))

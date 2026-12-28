@@ -47,7 +47,7 @@ def ensure_goku_export(host, name, client_ip, *, local=False):
 
     def execute(remote, password=""):
         return subprocess.run([*ssh, remote], input=password, capture_output=True, text=True,
-                              timeout=90, env=system_environment())
+                              timeout=90, env=system_environment(), check=False)
 
     try:
         result = execute(
@@ -88,7 +88,7 @@ def retire_goku_export(database, device, goku_host, client_ip, *, known_hosts, p
             return subprocess.run(
                 ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
                  "-o", "ConnectTimeout=7", *ssh_destination(goku_host), remote],
-                input=stdin, capture_output=True, text=True, timeout=90,
+                input=stdin, capture_output=True, text=True, timeout=90, check=False,
                 env=system_environment(),
             )
 

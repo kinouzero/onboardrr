@@ -7,9 +7,10 @@ from base64 import b64decode
 from pathlib import PurePosixPath
 from urllib.parse import urlsplit
 
+from .compose_templates import periphery_template, resolve_values
 from .inventory import NAS_PROFILE
 from .komodo import MONGO_ID, REGISTRATION_STEP
-from .kuma import kuma_on_host, kuma_tcp_values
+from .pangolin_network import destination_ipv4
 from .primary_storage import storage_endpoint
 from .runs import Ownership, Resource, ResourceKind
 from .storage import device_lock
@@ -41,7 +42,7 @@ def outbound_server(komodo, name, identifier, *, bootstrap_host=None):
     return server
 
 
-def advance_recovery(runs, run, server_id, name, compose_mount, network_id=None, *, nas=False):
+def advance_recovery(runs, run, server_id, name, compose_mount, network_id=None, *, nas=False, local=False):
     known = {(item["kind"], item["reference"]) for item in run["resources"]}
     compose_path = f"/share/compose/{name}"
     data_path = f"/share/docker/komodo/data/{name}"
@@ -56,6 +57,9 @@ def advance_recovery(runs, run, server_id, name, compose_mount, network_id=None,
                                  (ResourceKind.DOCKER_NETWORK, network_reference)],
         "periphery": [(ResourceKind.DOCKER_NETWORK, network_reference)] if nas and owned_network else [],
     }
+    if local:
+        stages.update({"goku-files": [], "linux": [],
+                       "periphery": [(ResourceKind.DOCKER_NETWORK, network_reference)] if owned_network else []})
     while run["next_step"] in stages:
         step = run["next_step"]
         for kind, reference in stages[step]:
@@ -68,14 +72,30 @@ def advance_recovery(runs, run, server_id, name, compose_mount, network_id=None,
     return run["next_step"]
 
 
+def _validate_report(report, expected_mount):
+    if not isinstance(report, dict) or not report:
+        raise ValueError("Invalid Periphery host report.")
+    if "error" in report or "compose_mount" not in report:
+        raise ValueError(report.get("error", "Outbound Periphery host checks or startup failed."))
+    path = report["compose_mount"]
+    mount = PurePosixPath(path) if isinstance(path, str) else None
+    if (mount is None or not mount.is_absolute() or mount.parts[-2:] != (".docker", "compose")
+            or ".." in mount.parts or (expected_mount is not None and path != expected_mount)):
+        raise ValueError("The target did not report the expected Compose mount.")
+    if (not isinstance(report.get("running"), bool) or "public_key" not in report
+            or ((report["running"] or expected_mount is not None) and not report["public_key"])
+            or (report.get("owned_network") is not None and not isinstance(report["owned_network"], str))):
+        raise ValueError("Invalid Periphery host report.")
+    if report["public_key"] is not None:
+        x25519_key(report["public_key"])
+
+
 def recover_outbound(device, runs, komodo, *, known_hosts, public_key, cifs_source, nfs_source,
                      expected_version=None, server_id=None, apply=False, replace_agent_key=False,
                      bootstrap=False):
     from . import ssh
 
     nas = device["profile"] == NAS_PROFILE
-    if not nas and not nfs_source:
-        raise ValueError("Provide the expected Periphery NFS mount source.")
     core_version = komodo.version() if bootstrap or expected_version else None
     if bootstrap and expected_version is None:
         expected_version = core_version
@@ -87,16 +107,12 @@ def recover_outbound(device, runs, komodo, *, known_hosts, public_key, cifs_sour
         raise ValueError("Bootstrap and key replacement must be run separately.")
     name = device["name"]
     with device_lock(runs.database, device):
-        histories = runs.list(name)
-        if not histories or histories[0]["next_step"] == "ssh":
+        latest = runs.latest(name)
+        if not latest or latest["next_step"] == "ssh":
             raise ValueError("Complete SSH enrollment before recovering Periphery.")
-        run = runs.show(histories[0]["id"])
-        recorded_ids = {
-            item["reference"] for history in histories for item in runs.show(history["id"])["resources"]
-            if item["kind"] == ResourceKind.KOMODO_SERVER
-        }
-        if server_id is None and len(recorded_ids) == 1:
-            server_id = next(iter(recorded_ids))
+        run = runs.show(latest["id"])
+        if server_id is None:
+            server_id = runs.recorded_komodo_server(run["device_id"])
         if not server_id or not MONGO_ID.fullmatch(server_id):
             raise ValueError("Provide the verified Komodo server ID when history does not identify one server.")
         if any(item["reference"] != server_id for item in run["resources"]
@@ -117,71 +133,80 @@ def recover_outbound(device, runs, komodo, *, known_hosts, public_key, cifs_sour
         payload = {"device": name, "device_id": device["id"], "version": expected_version,
                    "core_url": f"https://{authority}",
                    "core_public_key": core_key, "nfs_source": nfs_source,
-                   "bootstrap": bootstrap}
+                   "bootstrap": bootstrap, "local_mode": True}
+        payload["compose"] = resolve_values(periphery_template(), {
+            "HOSTNAME": name, "KOMODO_VERSION": expected_version,
+            "PERIPHERY_CORE_PUBLIC_KEYS": core_key, "URL_KOMODO": payload["core_url"],
+        })
         if nas:
             if run["next_step"] in {REGISTRATION_STEP, "nas-prepare", "goku-files", "linux"}:
                 raise ValueError("Complete the Goku storage checks before recovering QNAP Periphery.")
             payload["nas"] = True
             payload["local_storage"] = name == storage_endpoint(runs.database).name
         ssh_options = {"entware": True} if nas else {}
-        with ssh.agent_identity(ssh.load_public_key(public_key)) as agent:
-            with ssh.connect(device, known_hosts, key=agent) as client:
-                def remote(action, **fields):
-                    request = {**payload, "action": action, **fields}
-                    result = json.loads(ssh.script(client, "reconcile.py", json.dumps(request).encode(),
-                                                   timeout=500 if action == "start" else 80, **ssh_options))
-                    if "compose_mount" not in result:
-                        raise ValueError(result.get("error", "Outbound Periphery host checks or startup failed."))
-                    return result
+        with (
+            ssh.agent_identity(ssh.load_public_key(public_key)) as agent,
+            ssh.connect(device, known_hosts, key=agent) as client,
+        ):
+            def remote(action, *, expected_mount=None, **fields):
+                request = {**payload, "action": action, **fields}
+                result = json.loads(ssh.script(client, "reconcile.py", json.dumps(request).encode(),
+                                               timeout=500 if action == "start" else 80, **ssh_options))
+                _validate_report(result, expected_mount)
+                return result
 
-                observed = remote("inspect")
-                mount = PurePosixPath(observed["compose_mount"])
-                if not mount.is_absolute() or mount.parts[-2:] != (".docker", "compose") or ".." in mount.parts:
-                    raise ValueError("The target did not report a valid Compose mount.")
-                local_key = x25519_key(observed["public_key"]) if observed["public_key"] else None
-                registered_key = server.get("info", {}).get("public_key")
-                needs_replacement = not local_key or local_key != registered_key
-                if bootstrap and ((registered_key and needs_replacement)
-                                  or (server["config"]["enabled"] and needs_replacement)):
-                    raise ValueError("The recorded Komodo key does not match the device. Use Periphery recovery.")
-                report = {"device": name, "server_id": server_id, "next_step": run["next_step"],
-                          "agent_running": observed["running"],
-                          "requires_key_replacement": needs_replacement and not bootstrap}
-                if not apply:
-                    return report
-                if needs_replacement and not (replace_agent_key or bootstrap):
-                    raise ValueError("Replacing the Komodo agent key requires --replace-agent-key.")
-                if needs_replacement and not bootstrap and komodo._request(
-                    "/read", "GetServerState", {"server": server_id},
-                ).get("status") != "NotOk":
-                    raise ValueError("Replace the agent key only when the existing Komodo server is offline.")
-                if bootstrap or not observed["running"] or needs_replacement:
-                    payload["kuma_local"] = kuma_on_host(client, entware=nas)
-                    if not payload["kuma_local"]:
-                        values = kuma_tcp_values(device)
-                        payload["docker_endpoint"] = f"http://{values['HOST_IP']}:{values['DOCKER_API_PORT']}"
-                    prepared = remote("stage")
-                    observed = prepared
-                    local_key = x25519_key(prepared["public_key"])
+            observed = remote("inspect")
+            mount = observed["compose_mount"]
+            local_key = observed["public_key"]
+            registered_key = server.get("info", {}).get("public_key")
+            needs_replacement = not local_key or local_key != registered_key
+            if bootstrap and ((registered_key and needs_replacement)
+                              or (server["config"]["enabled"] and needs_replacement)):
+                raise ValueError("The recorded Komodo key does not match the device. Use Periphery recovery.")
+            report = {"device": name, "server_id": server_id, "next_step": run["next_step"],
+                      "agent_running": observed["running"],
+                      "requires_key_replacement": needs_replacement and not bootstrap}
+            if not apply:
+                return report
+            if needs_replacement and not (replace_agent_key or bootstrap):
+                raise ValueError("Replacing the Komodo agent key requires --replace-agent-key.")
+            if needs_replacement and not bootstrap and komodo._request(
+                "/read", "GetServerState", {"server": server_id},
+            ).get("status") != "NotOk":
+                raise ValueError("Replace the agent key only when the existing Komodo server is offline.")
+            if bootstrap or not observed["running"] or needs_replacement:
+                payload["docker_host_ip"] = destination_ipv4(device, None)
+                prepared = remote("stage", expected_mount=mount)
+                observed = prepared
+                if local_key and prepared["public_key"] != local_key:
+                    raise ValueError("The local Periphery key changed during recovery.")
+                local_key = prepared["public_key"]
+                current = outbound_server(komodo, name, server_id, bootstrap_host=bootstrap_host)
+                latest = current.get("info", {}).get("public_key")
+                if latest != local_key:
+                    if latest != registered_key or not (
+                        replace_agent_key or (bootstrap and not latest and not current["config"]["enabled"])
+                    ):
+                        raise ValueError("The Komodo agent key changed during recovery.")
+                    if not bootstrap and komodo._request(
+                        "/read", "GetServerState", {"server": server_id},
+                    ).get("status") != "NotOk":
+                        raise ValueError("Replace the agent key only when the existing Komodo server is offline.")
+                    komodo._request("/write", "UpdateServerPublicKey", {"server": server_id, "public_key": local_key})
                     current = outbound_server(komodo, name, server_id, bootstrap_host=bootstrap_host)
-                    latest = current.get("info", {}).get("public_key")
-                    if latest != local_key:
-                        if latest != registered_key or not (
-                            replace_agent_key or (bootstrap and not latest and not current["config"]["enabled"])
-                        ):
-                            raise ValueError("The Komodo agent key changed during recovery.")
-                        if not bootstrap and komodo._request(
-                            "/read", "GetServerState", {"server": server_id},
-                        ).get("status") != "NotOk":
-                            raise ValueError("Replace the agent key only when the existing Komodo server is offline.")
-                        komodo._request("/write", "UpdateServerPublicKey", {"server": server_id, "public_key": local_key})
-                    if bootstrap and not current["config"]["enabled"]:
-                        komodo._request("/write", "UpdateServer", {
-                            "id": server_id, "config": {"address": "", "enabled": True},
-                        })
-                    if bootstrap and outbound_server(komodo, name, server_id).get("info", {}).get("public_key") != local_key:
+                    if current.get("info", {}).get("public_key") != local_key:
                         raise ValueError("Komodo did not save the prepared agent key.")
-                    if not prepared["running"] and remote("start", agent_public_key=local_key)["running"] is not True:
+                if bootstrap and not current["config"]["enabled"]:
+                    komodo._request("/write", "UpdateServer", {
+                        "id": server_id, "config": {"address": "", "enabled": True},
+                    })
+                    if outbound_server(komodo, name, server_id).get("info", {}).get("public_key") != local_key:
+                        raise ValueError("Komodo did not save the prepared agent key.")
+                if not prepared["running"]:
+                    started = remote("start", expected_mount=mount, agent_public_key=local_key)
+                    if started["public_key"] != local_key:
+                        raise ValueError("The local Periphery key changed during startup.")
+                    if not started["running"]:
                         raise ValueError("Outbound Periphery did not start.")
         deadline = time.monotonic() + 60
         while komodo._request("/read", "GetServerState", {"server": server_id}).get("status") != "Ok":
@@ -192,5 +217,5 @@ def recover_outbound(device, runs, komodo, *, known_hosts, public_key, cifs_sour
         if active.get("public_key") != local_key or active.get("version") != expected_version:
             raise ValueError("The active Komodo connection does not match the recovered agent.")
         return {**report, "agent_running": True, "status": "ready",
-                "next_step": advance_recovery(runs, run, server_id, name, str(mount), observed.get("owned_network"),
-                                              **({"nas": True} if nas else {}))}
+                "next_step": advance_recovery(runs, run, server_id, name, mount, observed.get("owned_network"),
+                                              local=True, **({"nas": True} if nas else {}))}

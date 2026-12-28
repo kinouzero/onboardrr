@@ -5,7 +5,6 @@ import json
 import ssl
 from urllib.parse import urlsplit
 
-
 MAX_RESPONSE = 4 * 1024 * 1024
 
 
@@ -37,7 +36,8 @@ class JsonService:
         self.port = origin.port
 
     def request(self, method, path, *, headers, operation, data=None):
-        if any(any(not 32 <= ord(character) <= 126 for character in value) for value in headers.values()):
+        if any(not isinstance(value, str) or any(not 32 <= ord(character) <= 126 for character in value)
+               for value in headers.values()):
             raise ValueError(f"{self.name} authentication header has an invalid format.")
         connection = http.client.HTTPSConnection(self.host, self.port, timeout=10)
         try:

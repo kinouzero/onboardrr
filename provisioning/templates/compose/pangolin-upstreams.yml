@@ -1,0 +1,73 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME:?Set the existing host network}
+
+services:
+  authentik-upstream: &upstream
+    cap_drop:
+      - ALL
+    command:
+      - --entrypoints.health.address=127.0.0.1:18080
+      - --entrypoints.origin.address=:${AUTHENTIK_UPSTREAM_PORT:-18480}
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
+      - --log.level=WARN
+      - --ping=true
+      - --ping.entrypoint=health
+      - --providers.file.directory=/etc/traefik/authentik-upstream/dynamic
+    healthcheck:
+      interval: 15s
+      retries: 3
+      start_period: 5s
+      test: [CMD, wget, -q, -O, /dev/null, 'http://127.0.0.1:18080/ping']
+      timeout: 5s
+    image: traefik:v3.8.2@sha256:2726607832a1f9475c4b011547ccc27bba3d29bca70841696e46fd3f3cdaf267
+    labels: &upstream-labels
+      docker.stack: network
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-traefik
+      wud.display.name: authentik-upstream
+      wud.watch: 'false'
+    logging:
+      driver: local
+      options:
+        max-file: '5'
+        max-size: 10m
+    mem_limit: 96m
+    memswap_limit: 96m
+    platform: linux/amd64
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    user: '1000:1000'
+    volumes:
+      - type: bind
+        source: ${HOME:?Set the target home}/.config/docker/authentik-ingress/pangolin
+        target: /etc/traefik/authentik-upstream
+        read_only: true
+        bind:
+          create_host_path: false
+
+  openbao-upstream:
+    <<: *upstream
+    command:
+      - --entrypoints.health.address=127.0.0.1:18080
+      - --entrypoints.origin.address=:${OPENBAO_UPSTREAM_PORT:-18280}
+      - --global.checknewversion=false
+      - --global.sendanonymoususage=false
+      - --log.level=WARN
+      - --ping=true
+      - --ping.entrypoint=health
+      - --providers.file.directory=/etc/traefik/openbao-upstream/dynamic
+    labels:
+      <<: *upstream-labels
+      wud.display.name: openbao-upstream
+    volumes:
+      - type: bind
+        source: ${HOME:?Set the target home}/.config/docker/openbao-ingress/pangolin
+        target: /etc/traefik/openbao-upstream
+        read_only: true
+        bind:
+          create_host_path: false

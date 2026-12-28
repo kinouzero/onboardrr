@@ -1,0 +1,38 @@
+services:
+  standby-oidc:
+    cap_add:
+      - NET_BIND_SERVICE
+    cap_drop:
+      - ALL
+    environment:
+      AUTH_HOST: ${KOMODO_STANDBY_AUTH_HOST:?Set the Authentik hostname}
+      AUTH_VIP: ${HOMELAB_INGRESS_IP:?Set the internal ingress VIP}
+      BRIDGE_GATEWAY: ${KOMODO_STANDBY_GATEWAY:?Set the internal bridge gateway}
+      BRIDGE_SUBNET: ${KOMODO_STANDBY_SUBNET:?Set the internal bridge subnet}
+    healthcheck:
+      interval: 5s
+      retries: 5
+      test: [CMD, haproxy, -c, -f, /usr/local/etc/haproxy/haproxy.cfg]
+      timeout: 3s
+    image: haproxy:3.2-alpine@sha256:7816a9801a6846b912bc37e48529808e2fa87c3c47992441940f68e393ebcfeb
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      wud.display.name: standby-oidc
+      wud.watch: 'false'
+    mem_limit: 64m
+    network_mode: host
+    profiles:
+      - recovery
+    read_only: true
+    restart: 'no'
+    security_opt:
+      - no-new-privileges:true
+    user: 0:0
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/komodo-standby-oidc.cfg
+        target: /usr/local/etc/haproxy/haproxy.cfg
+        type: bind

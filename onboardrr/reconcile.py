@@ -2,16 +2,26 @@
 
 import json
 import re
-from pathlib import PurePosixPath
 
 from .inventory import NAS_PROFILE
-from .periphery import COMPOSE, TEMPLATE, GokuPeripheryError, SECRET_ASSIGNMENT, has_nas_bind, read_goku_files
+from .periphery import (
+    COMPOSE,
+    SECRET_ASSIGNMENT,
+    TEMPLATE,
+    GokuPeripheryError,
+    has_nas_bind,
+    verify_goku_data,
+)
 from .primary_storage import StorageEndpoint, storage_endpoint
 from .runs import Failure, Ownership, Resource, ResourceKind
 from .storage import device_lock
-
+from .validation import require_type
 
 STAGES = ("goku-files", "linux", "periphery")
+
+
+class PeripheryAbsent(ValueError):
+    """The host completed the Docker probe but found no running managed agent."""
 
 
 def staged_resources(name, compose_root, data_root, *, nas=False):
@@ -47,25 +57,30 @@ def verified_staged_resources(name, files, *, nas=False):
 
 
 def host_resources(device, known_hosts, public_key, cifs_source, nfs_source, *, stage, mounts_only=False,
-                   storage_name="goku"):
+                   storage_name="goku", local=False):
     from . import ssh
 
     nas = device["profile"] == NAS_PROFILE
-    if not public_key or (stage == "linux" and not nas and not nfs_source):
+    if not public_key or (stage == "linux" and not nas and not nfs_source and not local):
         raise ValueError("Provide an enrolled SSH key and the expected Periphery NFS source.")
     name = device["name"]
     key = ssh.load_public_key(public_key)
     options = {"entware": True} if nas else {}
     payload = json.dumps({
         "device": name, "device_id": device["id"], "nfs_source": nfs_source, "cifs_source": cifs_source,
+        **({"local_mode": True} if local else {}),
         "periphery": stage == "periphery", "mounts_only": mounts_only,
         **({"nas": True, "local_storage": name == storage_name} if nas else {}),
     }).encode()
     with ssh.agent_identity(key) as agent, ssh.connect(device, known_hosts, key=agent) as client:
         result = json.loads(ssh.script(client, "reconcile.py", payload, timeout=55, **options))
+    require_type(result, dict, "Invalid host readiness report.")
+    if (local and stage == "periphery" and result.keys() == {"ready", "periphery_absent"}
+            and result["ready"] is False and result["periphery_absent"] is True):
+        raise PeripheryAbsent("No running Periphery agent found.")
     if result.get("ready") is not True:
         raise ValueError(result.get("error", "Host readiness checks did not pass."))
-    if stage == "periphery" or nas:
+    if stage == "periphery" or nas or local:
         return []
     mounts = [Resource(ResourceKind.MOUNT, f"/share/docker/komodo/data/{name}", Ownership.REUSED)]
     if mounts_only:
@@ -78,16 +93,16 @@ def host_resources(device, known_hosts, public_key, cifs_source, nfs_source, *, 
 
 
 def reconcile(device, runs, komodo, *, compose_root, data_root, known_hosts, public_key,
-              cifs_source, nfs_source, apply, goku_host=None, through=None, only=None):
+              cifs_source, nfs_source, apply, goku_host=None, through=None, only=None, local=False):
     name = device["name"]
     nas = device["profile"] == NAS_PROFILE
     storage = goku_host if isinstance(goku_host, StorageEndpoint) else storage_endpoint(runs.database)
     verification = "verify-local" if nas and name == storage.name else "verify"
     with device_lock(runs.database, device):
-        history = runs.list(name)
-        if not history or history[0]["next_step"] in {"ssh", "nas-prepare", "komodo-registration"}:
+        latest = runs.latest(name)
+        if not latest or latest["next_step"] in {"ssh", "nas-prepare", "komodo-registration"}:
             raise ValueError("Enroll the SSH key and register this device before reconciling.")
-        run = runs.show(history[0]["id"])
+        run = runs.show(latest["id"])
         step = run["next_step"]
         report = {"device": name, "run_id": run["id"], "next_step": step, "checks": {}}
         limit = only or through
@@ -99,15 +114,21 @@ def reconcile(device, runs, komodo, *, compose_root, data_root, known_hosts, pub
         while step in STAGES:
             try:
                 if step == "goku-files":
-                    resources = (verified_staged_resources(name, read_goku_files(goku_host, name, verification),
-                                                          nas=verification == "verify-local")
-                                 if goku_host else staged_resources(name, compose_root, data_root,
-                                                                   nas=verification == "verify-local"))
+                    if local:
+                        resources = []
+                    elif goku_host:
+                        verify_goku_data(goku_host, name, local=verification == "verify-local")
+                        resources = [
+                            Resource(ResourceKind.GOKU_DIRECTORY, f"/share/docker/komodo/data/{name}", Ownership.REUSED)
+                        ]
+                    else:
+                        resources = staged_resources(name, compose_root, data_root, nas=verification == "verify-local")
                 else:
                     resources = host_resources(
                         device, known_hosts, public_key, cifs_source, nfs_source, stage=step,
                         **({"mounts_only": True} if only == "linux" else {}),
                         **({"storage_name": storage.name} if nas else {}),
+                        **({"local": True} if local else {}),
                     )
                 if step == "periphery":
                     ids = {item["reference"] for item in run["resources"] if item["kind"] == ResourceKind.KOMODO_SERVER}
@@ -117,7 +138,11 @@ def reconcile(device, runs, komodo, *, compose_root, data_root, known_hosts, pub
                         raise ValueError("The recorded Periphery server is not ready in Komodo.")
             except (OSError, ValueError) as error:
                 report["checks"][step] = False
-                if isinstance(error, GokuPeripheryError) or device["profile"] == NAS_PROFILE:
+                if isinstance(error, PeripheryAbsent):
+                    report["periphery_absent"] = True
+                elif local and step == "periphery":
+                    report["blockers"] = ["Verify Docker, the Periphery project and the recorded Komodo server before retrying."]
+                elif isinstance(error, GokuPeripheryError) or device["profile"] == NAS_PROFILE:
                     report["blockers"] = [str(error)]
                 if apply:
                     runs.mark_failed(run["id"], step, Failure.STEP_FAILED)

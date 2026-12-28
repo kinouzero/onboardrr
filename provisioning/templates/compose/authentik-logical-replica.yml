@@ -1,0 +1,79 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  authentik-replica:
+    command:
+      - postgres
+      - -c
+      - hba_file=/etc/postgresql/authentik-replica-hba.cfg
+      - -c
+      - listen_addresses=
+      - -c
+      - log_destination=jsonlog
+      - -c
+      - log_filename=authentik-%a.log
+      - -c
+      - log_min_error_statement=panic
+      - -c
+      - log_rotation_age=1d
+      - -c
+      - log_rotation_size=0
+      - -c
+      - log_timezone=UTC
+      - -c
+      - log_truncate_on_rotation=on
+      - -c
+      - logging_collector=on
+      - -c
+      - max_slot_wal_keep_size=2GB
+      - -c
+      - shared_buffers=64MB
+      - -c
+      - wal_level=logical
+    cpus: 1.25
+    environment:
+      PGDATA: /var/lib/postgresql/data/pgdata
+      POSTGRES_DB: authentik
+      POSTGRES_HOST_AUTH_METHOD: scram-sha-256
+      POSTGRES_PASSWORD_FILE: /run/authentik/replica-admin-password
+    healthcheck:
+      interval: 10s
+      retries: 8
+      start_period: 20s
+      test: [CMD, gosu, postgres, pg_isready, -h, /var/run/postgresql, -U, postgres, -d, authentik]
+      timeout: 4s
+    image: postgres:16.16-bookworm@sha256:cd0e9518bda5f2ea667ff84d22795d089720c883f288e215d97ce57437e8ef37
+    labels:
+      docker.stack: authentik
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.watch: 'false'
+    mem_limit: 512m
+    memswap_limit: 512m
+    restart: always
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${AUTHENTIK_LOGICAL_REPLICA_ROOT:?Set the local Authentik logical replica root}/credentials/replica-admin-password
+        target: /run/authentik/replica-admin-password
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTHENTIK_LOGICAL_REPLICA_ROOT:?Set the local Authentik logical replica root}/database
+        target: /var/lib/postgresql/data
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${ONBOARDRR_ASSETS}/authentik-replica-hba.cfg
+        target: /etc/postgresql/authentik-replica-hba.cfg
+        type: bind
+      - bind:
+          create_host_path: false
+        source: ${AUTHENTIK_LOGICAL_REPLICA_ROOT:?Set the local Authentik logical replica root}/socket
+        target: /var/run/postgresql
+        type: bind

@@ -6,9 +6,9 @@ from datetime import UTC, datetime
 from enum import StrEnum
 from uuid import UUID, uuid4
 
-from .inventory import NAS_PROFILE
+from .inventory import NAS_PROFILE, normalize_name
 from .storage import connect
-
+from .validation import require_type
 
 STEPS = (
     "ssh",
@@ -64,8 +64,8 @@ class Resource:
     content_sha256: str | None = None
 
     def __post_init__(self):
-        if not isinstance(self.kind, ResourceKind) or not isinstance(self.ownership, Ownership):
-            raise ValueError("Use a supported resource kind and ownership.")
+        require_type(self.kind, ResourceKind, "Use a supported resource kind and ownership.")
+        require_type(self.ownership, Ownership, "Use a supported resource kind and ownership.")
         if (
             not isinstance(self.reference, str)
             or not REFERENCE.fullmatch(self.reference)
@@ -91,7 +91,7 @@ def timestamp():
 
 def device_id(connection, name):
     row = connection.execute(
-        "SELECT id FROM devices WHERE name = ?", (name.lower(),)
+        "SELECT id FROM devices WHERE name = ?", (normalize_name(name),)
     ).fetchone()
     if row is None:
         raise ValueError("Unknown device. Register it with onboardrr add.")
@@ -140,11 +140,14 @@ def create_run(connection, identifier, profile):
     return connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
 
 
-def change_run_workflow(connection, identifier, profile):
-    previous = connection.execute(
-        "SELECT id FROM runs WHERE device_id = ? ORDER BY opened_at DESC, id DESC LIMIT 1", (identifier,),
+def latest_run(connection, identifier):
+    return connection.execute(
+        "SELECT * FROM runs WHERE device_id = ? ORDER BY opened_at DESC, id DESC LIMIT 1", (identifier,),
     ).fetchone()
-    if previous is None:
+
+
+def change_run_workflow(connection, identifier, profile):
+    if latest_run(connection, identifier) is None:
         return
     connection.execute(
         "UPDATE runs SET finished_at = ? WHERE device_id = ? AND finished_at IS NULL", (timestamp(), identifier),
@@ -166,6 +169,13 @@ class RunStore:
             if row is None:
                 profile = connection.execute("SELECT profile FROM devices WHERE id = ?", (identifier,)).fetchone()["profile"]
                 row = create_run(connection, identifier, profile)
+            return run_summary(row, current_step(connection, row["id"]))
+
+    def latest(self, name):
+        with connect(self.database) as connection:
+            row = latest_run(connection, device_id(connection, name))
+            if row is None:
+                return None
             return run_summary(row, current_step(connection, row["id"]))
 
     def list(self, name):
@@ -256,6 +266,47 @@ class RunStore:
         with connect(self.database, write=True) as connection:
             connection.execute("INSERT OR IGNORE INTO automatic_components VALUES (?, ?)", (run_id, component))
 
+    def recorded_komodo_server(self, identifier):
+        """Infer a server only when all active registrations for this device agree."""
+        with connect(self.database) as connection:
+            rows = connection.execute(
+                """SELECT DISTINCT resource.reference
+                   FROM runs JOIN run_resources AS resource ON resource.run_id = runs.id
+                   WHERE runs.device_id = ? AND resource.kind = 'komodo-server'
+                     AND resource.retired_at IS NULL
+                   LIMIT 2""",
+                (identifier,),
+            ).fetchall()
+        return rows[0]["reference"] if len(rows) == 1 else None
+
+    def retire_komodo_stacks(self, identifier, stack_ids):
+        """Release only verified stack IDs after moving their baseline services to the host."""
+        from .komodo import MONGO_ID
+
+        stack_ids = tuple(stack_ids)
+        if not stack_ids:
+            return 0
+        if not all(isinstance(item, str) and MONGO_ID.fullmatch(item) for item in stack_ids):
+            raise ValueError("Provide the verified Komodo stack IDs for this device.")
+        with connect(self.database, write=True) as connection:
+            # Include past releases so retrying the same transfer is safe.
+            recorded = connection.execute(
+                """SELECT DISTINCT resource.reference
+                   FROM runs JOIN run_resources AS resource ON resource.run_id = runs.id
+                   WHERE runs.device_id = ? AND resource.kind = 'komodo-stack'""",
+                (identifier,),
+            )
+            references = set(stack_ids)
+            if not references <= {row["reference"] for row in recorded}:
+                raise ValueError("A Komodo stack was not recorded for this device.")
+            retired_at = timestamp()
+            return connection.executemany(
+                """UPDATE run_resources SET retired_at = ?
+                   WHERE kind = 'komodo-stack' AND reference = ? AND retired_at IS NULL
+                   AND run_id IN (SELECT id FROM runs WHERE device_id = ?)""",
+                ((retired_at, reference, identifier) for reference in references),
+            ).rowcount
+
     def unregister_komodo(self, identifier, servers):
         with connect(self.database, write=True) as connection:
             changed = 0
@@ -277,8 +328,7 @@ class RunStore:
                 )
 
     def mark_failed(self, run_id, step, reason=Failure.STEP_FAILED):
-        if not isinstance(reason, Failure):
-            raise ValueError("Use a supported, non-secret failure code.")
+        require_type(reason, Failure, "Use a supported, non-secret failure code.")
         with connect(self.database, write=True) as connection:
             require_current_step(connection, run_id, step)
             connection.execute(

@@ -1,0 +1,156 @@
+name: komodo
+
+networks:
+  default:
+    external: true
+    name: ${KOMODO_CORE_NETWORK:-${HOSTNAME}}
+
+services:
+  komodo:
+    command:
+      - /bin/bash
+      - -ec
+      - |
+        if [ -n "$$KOMODO_CORE_NETWORK" ]; then
+          until [ -r /run/onboardrr-komodo/fence-ready ]; do sleep 1; done
+          unset KOMODO_FIRST_SERVER
+        fi
+        exec /bin/bash /run/komodo-openbao/watch-core.sh
+    container_name: komodo
+    depends_on:
+      komodo-ferretdb:
+        condition: service_started
+    environment:
+      KOMODO_CONFIG_PATHS: /config,/run/komodo-openbao/rendered/core.config.toml
+      KOMODO_CORE_NETWORK: ${KOMODO_CORE_NETWORK:-}
+      KOMODO_DATABASE_ADDRESS: komodo-ferretdb:27017
+      KOMODO_DATABASE_PASSWORD: ${POSTGRES_PASSWORD}
+      KOMODO_DATABASE_USERNAME: ${USER}
+      KOMODO_DISABLE_CONFIRM_DIALOG: true
+      KOMODO_DISABLE_USER_REGISTRATION: true
+      KOMODO_FIRST_SERVER: https://komodo-agent:${KOMODO_PORT_AGENT}
+      KOMODO_HOST: ${URL_KOMODO}
+      KOMODO_JWT_SECRET: ${KOMODO_JWT_SECRET}
+      KOMODO_LOCAL_AUTH: false
+      KOMODO_OIDC_CLIENT_ID: ${KOMODO_OIDC_CLIENT_ID}
+      KOMODO_OIDC_CLIENT_SECRET: ${KOMODO_OIDC_CLIENT_SECRET}
+      KOMODO_OIDC_ENABLED: true
+      KOMODO_OIDC_PROVIDER: ${URL_AUTH}/application/o/komodo/
+      KOMODO_PASSKEY: ${KOMODO_PASSKEY}
+      KOMODO_WEBHOOK_SECRET: ${KOMODO_WEBHOOK_SECRET}
+      TZ: ${TZ}
+    healthcheck:
+      interval: 30s
+      retries: 3
+      start_period: 10s
+      test: [CMD-SHELL, 'curl -f -s -o /dev/null http://127.0.0.1:9120 || exit 1']
+      timeout: 10s
+    image: ghcr.io/moghtech/komodo-core
+    init: true
+    labels:
+      docker.stack: komodo
+      homepage.href: ${URL_KOMODO}
+      homepage.group: Monitor
+      homepage.icon: sh-komodo
+      homepage.name: komodo
+      homepage.widget.key: ${KOMODO_API_KEY}
+      homepage.widget.secret: ${KOMODO_API_SECRET}
+      homepage.widget.showStacks: true
+      homepage.widget.showSummary: true
+      homepage.widget.type: komodo
+      homepage.widget.url: ${URL_KOMODO}
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      kuma.__web: '"${URL_KOMODO}"'
+      wud.display.icon: sh-komodo
+      wud.display.name: komodo-core
+      wud.link.template: https://github.com/moghtech/komodo/releases
+      wud.tag.include: ^\d+\.\d+\.\d+$$
+    networks:
+      - default
+    ports:
+      - ${KOMODO_PORT}:${KOMODO_PORT}
+    restart: always
+    volumes:
+      - type: volume
+        source: komodo_keys
+        target: /config/keys
+        volume:
+          nocopy: true
+      - /etc/localtime:/etc/localtime:ro
+      - ${HOME}/.config/docker/openbao/komodo/watch-core.sh:/run/komodo-openbao/watch-core.sh:ro
+      - ${KOMODO_RENDERED_DIR}:/run/komodo-openbao/rendered:ro
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${KOMODO_FENCE_RUNTIME_DIR:-${KOMODO_RENDERED_DIR}}
+        target: /run/onboardrr-komodo
+        type: bind
+
+  komodo-ferretdb:
+    depends_on:
+      komodo-postgres:
+        condition: service_healthy
+    environment:
+      FERRETDB_POSTGRESQL_URL: postgres://komodo-postgres:5432/postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      PGUSER: ${USER}
+    image: ghcr.io/ferretdb/ferretdb
+    labels:
+      docker.stack: komodo
+      homepage.group: Databases
+      homepage.href: ${URL_DB}
+      homepage.icon: sh-ferretdb
+      homepage.name: komodo-ferretdb
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-ferretdb
+      wud.display.name: komodo-ferretdb
+      wud.link.template: https://github.com/FerretDB/FerretDB/releases
+      wud.watch: 'true'
+      wud.tag.include: ^2\.\d+\.\d+$$
+    networks:
+      - default
+    restart: always
+    volumes:
+      - ferretdb_state:/state
+
+  komodo-postgres:
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${USER}
+    healthcheck:
+      test: [CMD, pg_isready, -d, postgres, -U, '${USER}']
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    image: ghcr.io/ferretdb/postgres-documentdb
+    labels:
+      docker.stack: komodo
+      homepage.group: Databases
+      homepage.href: ${URL_DB}
+      homepage.icon: sh-postgresql
+      homepage.name: komodo-postgres
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.icon: sh-postgresql
+      wud.display.name: komodo-postgres
+      wud.link.template: https://github.com/FerretDB/documentdb/releases
+      wud.watch: 'true'
+      wud.tag.include: '^17-\d+\.\d+\.\d+-ferretdb-2\.\d+\.\d+$$'
+      wud.tag.transform: ^\d+-(\d+\.\d+\.\d+)-ferretdb-.*$$ => $$1
+    networks:
+      - default
+    restart: always
+    volumes:
+      - ${HOME}/.config/docker/komodo/db/documentdb:/var/lib/postgresql/data
+
+
+volumes:
+  ferretdb_state:
+    driver: local
+    name: ${HOSTNAME}_ferretdb_state
+  komodo_keys:
+    driver: local
+    name: ${HOSTNAME}_komodo_keys

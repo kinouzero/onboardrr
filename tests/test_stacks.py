@@ -1,117 +1,17 @@
-import json
-import socket
 import unittest
-from pathlib import Path
-from tempfile import TemporaryDirectory
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from onboardrr.http_json import HttpStatusError
-from onboardrr.runs import Ownership, Resource, ResourceKind
-from onboardrr.stacks import (
-    apply_baseline, baseline_address, deploy_stack, ensure_host_value, instance_config, preview_baseline,
-    publish_hostname, publish_host_variable, wait_for_host_aliases,
-    template_requirements,
-)
+from onboardrr.stacks import baseline_address, ensure_host_value, wait_update
 
 
-class BaselineStacksTest(unittest.TestCase):
-    def test_hostname_comes_from_the_stack_environment(self):
-        template = {"file_contents": "name: ${HOSTNAME}\n", "environment": "HOSTNAME=[[_HOSTNAME]]\n"}
-        result = instance_config("monitoring", template, "lab-pi", "server", {})
-        self.assertEqual(result["environment"], "HOSTNAME=[[LAB_PI_HOSTNAME]]\n")
-        self.assertEqual(result["compose_cmd_wrapper"], "env -u HOSTNAME [[COMPOSE_COMMAND]]")
-        self.assertIn("config", result["compose_cmd_wrapper_include"])
-        self.assertIn("up", result["compose_cmd_wrapper_include"])
-
-    def test_preview_checks_readiness_and_references_without_exposing_values(self):
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab-pi", "id": "server", "info": {"state": "Disabled"}}],
-            [
-                {"name": "lab-pi-docker", "info": {"server_id": "server"}},
-                {"name": "stack-monitoring", "id": "monitoring-template", "template": True},
-                {"name": "stack-network", "id": "network-template", "template": True},
-            ],
-            [{"name": "DOMAIN", "value": "fixture-secret-value"}],
-            ["BESZEL_AGENT_KEY"],
-            {"config": {"file_contents": "${HOST_IP} ${DOCKER_HOSTNAME} ${KEY} ${LOG_LEVEL:-info} $${ESCAPED}",
-                        "environment": "DOCKER_HOSTNAME=[[_HOSTNAME]]\nKEY=[[BESZEL_AGENT_KEY]]"}},
-            {"config": {"file_contents": "${NEWT_ID} ${NEWT_SECRET}",
-                        "environment": "NEWT_ID=fixture\nNEWT_SECRET=fixture"}},
-        ]
-        result = preview_baseline(api, {"name": "lab-pi"}, primary_server="zero")
-        docker, monitoring, network = result["stacks"]
-        self.assertEqual(docker["action"], "reuse")
-        self.assertEqual(monitoring["missing_environment_keys"], ["HOST_IP"])
-        self.assertEqual(monitoring["missing_variables"], ["LAB_PI_HOSTNAME", "LAB_PI_IP"])
-        self.assertEqual(network["missing_variables"], ["LAB_PI_NEWT_ID", "LAB_PI_NEWT_SECRET"])
-        self.assertTrue(result["blockers"])
-        self.assertNotIn("fixture-secret-value", json.dumps(result))
-        self.assertTrue(all(call.args[0] == "/read" for call in api._request.call_args_list))
-
-    def test_primary_server_skips_komodo(self):
-        api = Mock()
-        result = preview_baseline(api, {"name": "main"}, primary_server="main")
-        self.assertEqual(result["status"], "skipped")
-        api._request.assert_not_called()
-
-    def test_conflicting_stack_is_not_reused(self):
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab", "id": "expected", "info": {"state": "Ok"}}],
-            [{"name": "lab-docker", "info": {"server_id": "other"}}],
-            [],
-            [],
-        ]
-        result = preview_baseline(api, {"name": "lab"}, primary_server="zero")
-        self.assertEqual([s["action"] for s in result["stacks"]], ["conflict", "blocked", "blocked"])
-
-    def test_rejects_templates_that_use_host_files(self):
-        with self.assertRaisesRegex(ValueError, "inline Compose"):
-            template_requirements({"file_contents": "services: {}", "files_on_host": True}, "LAB")
-
-    def test_docker_requirements_use_the_device_ip_for_the_added_lan_binding(self):
-        requirements = template_requirements({
-            "file_contents": "ports:\n  - ${DOCKER_API_PORT}:${DOCKER_API_INTERNAL_PORT}\n",
-            "environment": "HOST_IP=[[_IP]]\nDOCKER_API_PORT=[[PORT]]\nDOCKER_API_INTERNAL_PORT=2375\n",
-        }, "LAB", kind="docker")
-        self.assertEqual(requirements["variables"], ["LAB_IP", "PORT"])
-
-    def test_hostname_publication_reuses_the_vault_entry_and_an_existing_komodo_variable(self):
-        api, bao = Mock(), Mock()
-        bao.read.return_value = ("lab",)
-        self.assertFalse(publish_hostname(api, bao, "lab", {"LAB_HOSTNAME": "lab"}, set()))
-        bao.read.assert_called_once_with("lab/HOSTNAME", "value")
-        bao.create.assert_not_called()
-        api._request.assert_not_called()
-
-    def test_hostname_publication_refuses_a_mismatched_vault_entry(self):
-        api, bao = Mock(), Mock()
-        bao.read.return_value = ("other",)
-        with self.assertRaisesRegex(ValueError, "must match the device's inventory name"):
-            publish_hostname(api, bao, "lab", {}, set())
-        bao.create.assert_not_called()
-        api._request.assert_not_called()
-
+class BaselineAddressTest(unittest.TestCase):
     def test_core_ip_secret_is_validated_against_the_host_vault_entry(self):
-        api, bao = Mock(), Mock()
+        bao = Mock()
         bao.read.return_value = ("192.168.1.4",)
         self.assertEqual(baseline_address({"name": "lab"}, bao, {}, {"LAB_IP"}), "192.168.1.4")
         bao.read.assert_called_once_with("lab/IP", "value")
         bao.create.assert_not_called()
-        self.assertFalse(publish_host_variable(api, "LAB_IP", "192.168.1.4", {}, {"LAB_IP"}))
-        api._request.assert_not_called()
-        with self.assertRaisesRegex(ValueError, "differs from the stored OpenBao address"):
-            baseline_address({"name": "lab"}, bao, {"LAB_IP": "192.168.1.8"}, set())
-
-    @patch("onboardrr.stacks.sleep")
-    def test_waits_for_both_host_aliases_without_writing_komodo_variables(self, _sleep):
-        api = Mock()
-        api._request.side_effect = [["LAB_PI_IP"], ["LAB_PI_IP", "LAB_PI_HOSTNAME"]]
-        wait_for_host_aliases(api, "lab-pi", set())
-        self.assertEqual([call.args for call in api._request.call_args_list], [
-            ("/read", "ListSecrets"), ("/read", "ListSecrets"),
-        ])
 
     def test_new_ip_comes_from_the_inventory_target_and_must_be_private(self):
         bao = Mock()
@@ -135,176 +35,207 @@ class BaselineStacksTest(unittest.TestCase):
         self.assertEqual(baseline_address({"name": "lab"}, bao, {}, {"LAB_IP"}), "10.0.0.8")
         self.assertEqual([call.args for call in bao.read.call_args_list], [("lab/IP", "value"), ("lab/HOST_IP", "value")])
 
-    @patch("onboardrr.image_versions.docker_hub_tags")
-    @patch("onboardrr.host_resolution.socket.getaddrinfo")
-    def test_apply_creates_missing_stack_and_resumes_running_instances(self, resolve, tags):
-        tags.return_value = [
-            {"name": "1.9.0", "images": [{"os": "linux", "architecture": "arm64"}]},
-            {"name": "1.10.0", "images": [{"os": "linux", "architecture": "arm64"}]},
-            {"name": "1.11.0", "images": [{"os": "linux", "architecture": "amd64"}]},
-        ]
-        device = {"name": "lab-pi", "id": "device", "host": "lab-pi.local"}
-        resolve.return_value = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("192.168.1.146", 0))]
-        server_id, docker_id, monitoring_id, network_id, update_id, docker_tag, shared_tag = (
-            digit * 24 for digit in "1234567"
-        )
+    def test_existing_hostname_must_be_the_registered_device_before_any_write(self):
+        bao = Mock()
+        with self.assertRaisesRegex(ValueError, "DNS label"):
+            ensure_host_value(bao, "a/b", "HOSTNAME", "lab")
+        bao.read.assert_not_called()
+        bao.read.return_value = ("other",)
+        with self.assertRaisesRegex(ValueError, "inventory name"):
+            ensure_host_value(bao, "lab", "HOSTNAME", "lab")
+        bao.create.assert_not_called()
 
-        def listed(kind, identifier, state="running"):
-            return {
-                "name": f"lab-pi-{kind}", "id": identifier,
-                "info": {"server_id": server_id, "state": state},
-            }
+    def test_create_conflict_is_idempotent_only_if_the_value_matches(self):
+        for status, stored in ((400, "lab"), (409, "lab"), (409, "other"), (403, "lab")):
+            with self.subTest(status=status, stored=stored):
+                bao = Mock()
+                bao.read.side_effect = [HttpStatusError("OpenBao", "read", 404), (stored,)]
+                bao.create.side_effect = HttpStatusError("OpenBao", "create", status)
+                if stored == "lab" and status != 403:
+                    ensure_host_value(bao, "lab", "HOSTNAME", "lab")
+                else:
+                    with self.assertRaises(HttpStatusError) as error:
+                        ensure_host_value(bao, "lab", "HOSTNAME", "lab")
+                    self.assertEqual(error.exception.status, status)
+                bao.create.assert_called_once_with("lab/HOSTNAME", {"value": "lab"})
+                self.assertEqual(bao.read.call_count, 1 if status == 403 else 2)
 
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab-pi", "id": server_id, "info": {"state": "Ok"}}],
-            [
-                listed("monitoring", monitoring_id),
-                listed("network", network_id),
-                {"name": "stack-docker", "template": True, "id": "template", "tags": [docker_tag, shared_tag]},
-            ],
-            [
-                {"name": "DOCKER_API_PORT"},
-                {"name": "DOCKER_API_INTERNAL_PORT"},
-            ],
-            [],
-            {"config": {
-                "file_contents": "services:\n  proxy:\n    image: alpine/socat:1.8.0\n"
-                                 "    ports:\n      - ${DOCKER_API_PORT}:${DOCKER_API_INTERNAL_PORT}\n"
-                                 "    hostname: ${DOCKER_HOSTNAME}\n"
-                                 "    labels:\n      - 'wud.tag.include=^1\\.\\d+\\.\\d+$$'\n",
-                "environment": "DOCKER_HOSTNAME=[[_HOSTNAME]]\n"
-                               "DOCKER_API_PORT=[[DOCKER_API_PORT]]\n"
-                               "DOCKER_API_INTERNAL_PORT=[[DOCKER_API_INTERNAL_PORT]]\n",
-            }},
-            {"cpu_arch": "aarch64"},
-            {"name": "LAB_PI_HOSTNAME", "value": "lab-pi"},
-            {"name": "LAB_PI_IP", "value": "192.168.1.146"},
-            {"_id": {"$oid": docker_id}},
-            {"tags": [shared_tag]},
-            {},
-            {"tags": [shared_tag, docker_tag]},
-            {"_id": {"$oid": update_id}, "status": "Complete", "success": True},
-            [listed("docker", docker_id)],
-        ]
-        with TemporaryDirectory() as tmp:
-            runs = Mock(database=Path(tmp) / "inventory.sqlite3")
-            runs.list.return_value = [{"id": "run", "next_step": "komodo-stacks"}]
-            runs.show.return_value = {"id": "run", "resources": [
-                {"kind": "komodo-server", "reference": server_id, "step": "komodo-registration"},
-                {"kind": "komodo-stack", "reference": monitoring_id, "step": "komodo-stacks", "ownership": "created"},
-            ]}
-            bao = Mock()
-            bao.read.side_effect = HttpStatusError("OpenBao", "KV read", 404)
-            result = apply_baseline(api, device, primary_server="zero", runs=runs, host_bao=bao)
+    def test_confirmed_host_address_is_never_rewritten(self):
+        bao = Mock()
+        bao.read.return_value = ("10.0.0.8",)
+        ensure_host_value(bao, "lab", "IP", "10.0.0.8")
+        bao.create.assert_not_called()
 
-        self.assertEqual(result["status"], "applied")
-        self.assertEqual([call.args for call in bao.create.call_args_list], [
-            ("lab-pi/HOSTNAME", {"value": "lab-pi"}),
-            ("lab-pi/IP", {"value": "192.168.1.146"}),
-        ])
-        runs.record_resource.assert_any_call(
-            "run", "komodo-stacks", Resource(ResourceKind.KOMODO_VARIABLE, "LAB_PI_HOSTNAME", Ownership.CREATED),
-        )
-        runs.record_resource.assert_any_call(
-            "run", "komodo-stacks", Resource(ResourceKind.KOMODO_VARIABLE, "LAB_PI_IP", Ownership.CREATED),
-        )
-        writes = [call.args for call in api._request.call_args_list if call.args[0] != "/read"]
-        self.assertEqual(writes.pop(0), ("/write", "CreateVariable", {"name": "LAB_PI_HOSTNAME", "value": "lab-pi"}))
-        self.assertEqual(writes.pop(0), ("/write", "CreateVariable", {"name": "LAB_PI_IP", "value": "192.168.1.146"}))
-        self.assertEqual(len(writes), 3)
-        self.assertEqual(writes[0][:2], ("/write", "CreateStack"))
-        config = writes[0][2]["config"]
-        self.assertIn('"${HOST_IP}:${DOCKER_API_PORT}:${DOCKER_API_INTERNAL_PORT}"', config["file_contents"])
-        self.assertIn("image: alpine/socat:1.10.0", config["file_contents"])
-        self.assertEqual(result["stacks"][0]["image_updates"]["proxy"]["to"], "alpine/socat:1.10.0")
-        tags.assert_called_once_with("alpine/socat")
-        self.assertIn("HOST_IP=[[LAB_PI_IP]]", config["environment"])
-        self.assertIn("HOSTNAME=[[LAB_PI_HOSTNAME]]", config["environment"])
-        self.assertNotIn("DOCKER_HOSTNAME", config["file_contents"] + config["environment"])
-        self.assertEqual(writes[1], ("/write", "UpdateResourceMeta", {
-            "target": {"type": "Stack", "id": docker_id}, "tags": [shared_tag, docker_tag],
-        }))
-        self.assertEqual(writes[2], ("/execute", "DeployStack", {"stack": docker_id}))
-        for identifier, ownership in (
-            (docker_id, Ownership.CREATED), (monitoring_id, Ownership.CREATED), (network_id, Ownership.REUSED)
+    def test_address_mismatch_and_unreadable_vault_never_fall_back_to_dns(self):
+        bao = Mock()
+        with patch("onboardrr.stacks.destination_ipv4") as resolve:
+            bao.read.return_value = ("10.0.0.8",)
+            with self.assertRaisesRegex(ValueError, "differs"):
+                baseline_address({"name": "lab-pi"}, bao, {"LAB_PI_IP": "10.0.0.9"}, set())
+            with self.assertRaisesRegex(ValueError, "changed"):
+                ensure_host_value(bao, "lab-pi", "IP", "10.0.0.9")
+            bao.read.side_effect = HttpStatusError("OpenBao", "read", 403)
+            with self.assertRaises(HttpStatusError):
+                baseline_address({"name": "lab-pi"}, bao, {}, set())
+            resolve.assert_not_called()
+        bao.create.assert_not_called()
+
+    def test_missing_vault_value_prefers_komodo_then_requires_a_resolvable_host(self):
+        bao = Mock()
+        bao.read.side_effect = HttpStatusError("OpenBao", "read", 404)
+        device = {"name": "lab-pi", "host": "lab-pi.local"}
+        with patch("onboardrr.stacks.destination_ipv4", side_effect=ValueError("ambiguous")) as resolve:
+            self.assertEqual(baseline_address(device, bao, {"LAB_PI_IP": "10.0.0.8"}, set()), "10.0.0.8")
+            resolve.assert_not_called()
+            with self.assertRaisesRegex(ValueError, "hosts/lab-pi/IP"):
+                baseline_address(device, bao, {}, set())
+
+
+class StackUpdateTest(unittest.TestCase):
+    def setUp(self):
+        self.api = Mock()
+        self.identifier = "a" * 24
+        self.pending = {"_id": {"$oid": self.identifier}, "status": "InProgress", "success": True}
+        self.done = {**self.pending, "status": "Complete"}
+        self.sleep = self.enterContext(patch("onboardrr.stacks.sleep"))
+        self.enterContext(patch("onboardrr.stacks.monotonic", return_value=10))
+
+    def test_waits_for_the_accepted_update_without_resubmitting_the_operation(self):
+        self.api._request.side_effect = [self.pending, self.done]
+        wait_update(self.api, self.pending, 30)
+        self.assertEqual(self.api._request.call_args_list, [call("/read", "GetUpdate", {"id": self.identifier})] * 2)
+
+    def test_expired_operation_never_sleeps_or_queries_komodo(self):
+        with self.assertRaisesRegex(ValueError, "did not complete"):
+            wait_update(self.api, self.pending, 10)
+        self.sleep.assert_not_called()
+        self.api._request.assert_not_called()
+
+    def test_only_a_well_formed_acceptance_can_start_polling(self):
+        self.api._request.return_value = self.done
+        for response in (None, {}, {**self.pending, "_id": None}, {**self.pending, "success": "false"},
+                         {**self.pending, "success": False}, {"_id": self.pending["_id"], "success": True}):
+            with self.subTest(response=response), self.assertRaises(ValueError):
+                wait_update(self.api, response, 30)
+        self.api._request.assert_not_called()
+
+    def test_an_unrelated_failed_or_invalid_result_cannot_complete_this_operation(self):
+        for result in (None, {}, {**self.done, "success": False}, {**self.done, "success": "false"},
+                       {**self.done, "_id": {"$oid": "b" * 24}}):
+            self.api._request.return_value = result
+            with self.subTest(result=result), self.assertRaises(ValueError):
+                wait_update(self.api, self.pending, 30)
+
+
+class LocalBaselineTest(unittest.TestCase):
+    def setUp(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.compose = self.directory / "compose.baseline.yml"
+        self.settings = self.directory / "baseline.env"
+        self.komodo = self.directory / "compose.komodo.yml"
+
+    def test_combines_the_configured_agents_without_changing_stack_labels_or_volumes(self):
+        from onboardrr.baseline import merge_agents
+        from onboardrr.platform_stacks import stack_payload
+
+        model = {"name": "baseline", "networks": {"default": {}}, "services": {}}
+        merge_agents(model, {
+            "komodo": """
+services:
+  komodo-agent:
+    image: ghcr.io/moghtech/komodo-periphery:2.3.4
+    labels:
+      docker.stack: komodo
+      kuma.__docker: old
+    volumes:
+      - type: volume
+        source: komodo_data
+        target: /data
+volumes:
+  komodo_data: {}
+""",
+            "secrets": """
+services:
+  openbao:
+    image: unused/server
+  openbao-agent-compose:
+    image: ghcr.io/openbao/openbao:2.7.2
+    labels:
+      docker.stack: secrets
+      kuma.__docker: old
+    networks: [openbao]
+networks:
+  openbao:
+    external: true
+""",
+        })
+        self.assertEqual(set(model["services"]), {"komodo-agent", "openbao-agent-compose"})
+        self.assertEqual(model["volumes"]["komodo_data"], {"name": "komodo_komodo_data", "external": True})
+        self.assertIn("openbao", model["networks"])
+        request = stack_payload(model, "baseline", "lab", False)
+        self.assertIn('"${HOSTNAME}", "${HOST_IP}"', request["compose"])
+        self.assertIn("docker.stack: komodo", request["compose"])
+        self.assertIn("docker.stack: secrets", request["compose"])
+
+    def test_failed_promotion_restores_the_old_agent_and_manifest(self):
+        import hashlib
+        import subprocess
+
+        from onboardrr.remote.platform_stack import atomic_file, baseline_transaction
+
+        atomic_file(self.compose, "old baseline")
+        atomic_file(self.settings, "old settings")
+        atomic_file(self.komodo, "old agent")
+        digest = lambda value: hashlib.sha256(value.encode()).hexdigest()
+        recorded = {"komodo-agent": {"id": "old-container", "running": True}}
+        migrated = {"komodo-agent": {"id": "replacement", "running": False}}
+
+        def execute(command, **_options):
+            if "up" in command:
+                raise subprocess.CalledProcessError(1, command)
+
+        with (
+            patch("onboardrr.remote.platform_stack.subprocess.run", side_effect=execute) as run,
+            patch("onboardrr.remote.platform_stack.baseline_state", return_value=({}, {}, {}, migrated)),
+            self.assertRaisesRegex(ValueError, "previous Compose files and agents were restored"),
         ):
-            runs.record_resource.assert_any_call("run", "komodo-stacks", Resource(ResourceKind.KOMODO_STACK, identifier, ownership))
-        runs.complete_step.assert_called_once_with("run", "komodo-stacks")
-
-    def test_apply_rejects_newt_secret_stored_as_plain_variable_before_writes(self):
-        device = {"name": "lab", "id": "device"}
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab", "id": "server", "info": {"state": "Ok"}}],
-            [
-                {"name": "lab-docker", "info": {"server_id": "server", "state": "running"}},
-                {"name": "lab-monitoring", "info": {"server_id": "server", "state": "running"}},
-                {"name": "stack-network", "template": True, "id": "template"},
-            ],
-            [{"name": "LAB_NEWT_ID"}, {"name": "LAB_NEWT_SECRET"}],
-            [],
-            {"config": {"file_contents": "${NEWT_ID} ${NEWT_SECRET}"}},
-        ]
-        with TemporaryDirectory() as tmp:
-            runs = Mock(database=Path(tmp) / "inventory.sqlite3")
-            runs.list.return_value = [{"id": "run", "next_step": "komodo-stacks"}]
-            runs.show.return_value = {"id": "run", "resources": [
-                {"kind": "komodo-server", "reference": "server", "step": "komodo-registration"},
-            ]}
-            with self.assertRaisesRegex(ValueError, "Newt identity and secret"):
-                apply_baseline(api, device, primary_server="zero", runs=runs)
-        self.assertTrue(all(call.args[0] == "/read" for call in api._request.call_args_list))
-        runs.complete_step.assert_not_called()
-
-    def test_docker_proxy_can_be_applied_without_newt_credentials_or_advancing_other_stacks(self):
-        device = {"name": "lab", "id": "device"}
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab", "id": "server", "info": {"state": "Ok"}}],
-            [{"name": "lab-docker", "id": "docker", "info": {"server_id": "server", "state": "running"}}],
-            [], [],
-        ]
-        with TemporaryDirectory() as tmp:
-            runs = Mock(database=Path(tmp) / "inventory.sqlite3")
-            runs.list.return_value = [{"id": "run", "next_step": "komodo-stacks"}]
-            runs.show.return_value = {"id": "run", "resources": [
-                {"kind": "komodo-server", "reference": "server", "step": "komodo-registration"},
-            ]}
-            report = apply_baseline(api, device, primary_server="zero", runs=runs, kinds=("docker",))
-        self.assertEqual([item["name"] for item in report["stacks"]], ["lab-docker"])
-        runs.record_resource.assert_called_once_with("run", "komodo-stacks",
-                                                     Resource(ResourceKind.KOMODO_STACK, "docker", Ownership.REUSED))
-        runs.complete_step.assert_not_called()
-
-    def test_apply_recovers_tags_on_a_recorded_stack_without_recreating_or_redeploying_it(self):
-        device = {"name": "lab", "id": "device"}
-        docker_tag = "6" * 24
-        api = Mock()
-        api._request.side_effect = [
-            [{"name": "lab", "id": "server", "info": {"state": "Ok"}}],
-            [
-                {"name": f"lab-{kind}", "id": kind, "info": {"server_id": "server", "state": "running"}}
-                for kind in ("docker", "monitoring", "network")
-            ] + [{"name": "stack-docker", "template": True, "tags": [docker_tag]}],
-            [], [], {"tags": []}, {}, {"tags": [docker_tag]},
-        ]
-        with TemporaryDirectory() as tmp:
-            runs = Mock(database=Path(tmp) / "inventory.sqlite3")
-            runs.list.return_value = [{"id": "run", "next_step": "komodo-stacks"}]
-            runs.show.return_value = {"id": "run", "resources": [
-                {"kind": "komodo-server", "reference": "server"},
-                {"kind": "komodo-stack", "reference": "docker", "step": "komodo-stacks", "ownership": "created"},
-            ]}
-            result = apply_baseline(api, device, primary_server="zero", runs=runs)
-        self.assertEqual(result["status"], "applied")
-        self.assertEqual([call.args for call in api._request.call_args_list if call.args[0] != "/read"], [
-            ("/write", "UpdateResourceMeta", {"target": {"type": "Stack", "id": "docker"}, "tags": [docker_tag]}),
+            baseline_transaction(self.compose, self.settings, "desired baseline", "desired settings",
+                                 digest("old baseline"), ["komodo-agent"], recorded, {},
+                                 ["docker", "compose"], ["docker"], {}, self.directory,
+                                 {"komodo": {"digest": digest("old agent"), "compose": None}})
+        self.assertEqual(self.compose.read_text(), "old baseline")
+        self.assertEqual(self.settings.read_text(), "old settings")
+        self.assertEqual(self.komodo.read_text(), "old agent")
+        self.assertEqual([call.args[0] for call in run.call_args_list if "compose" not in call.args[0]], [
+            ["docker", "rename", "old-container", "komodo-agent-before-baseline"],
+            ["docker", "stop", "old-container"],
+            ["docker", "rm", "--force", "replacement"],
+            ["docker", "rename", "old-container", "komodo-agent"],
+            ["docker", "start", "old-container"],
         ])
-        runs.complete_step.assert_called_once_with("run", "komodo-stacks")
 
-    def test_resumes_a_deployment_already_in_progress_without_redeploying(self):
-        api = Mock()
-        api._request.return_value = [{"id": "stack", "info": {"state": "running"}}]
-        deploy_stack(api, "stack", "deploying")
-        api._request.assert_called_once_with("/read", "ListStacks", {"limit": 0})
+    def test_promotes_only_recognized_agents_and_detects_legacy_workloads(self):
+        import json
+
+        from onboardrr.remote.platform_stack import atomic_file, baseline_state
+
+        atomic_file(self.komodo, "fixture manifest")
+        rows = [
+            {"name": "/komodo-agent", "id": "agent", "running": True, "labels": {
+                "com.docker.compose.project": "komodo", "com.docker.compose.service": "komodo-agent",
+                "com.docker.compose.project.config_files": str(self.komodo),
+            }},
+            {"name": "/foreign-docker-api", "id": "docker", "running": True, "labels": {
+                "com.docker.compose.project": "docker", "com.docker.compose.service": "docker-api",
+            }},
+        ]
+        with patch("onboardrr.remote.platform_stack.subprocess.check_output",
+                   side_effect=["agent\ndocker", "\n".join(map(json.dumps, rows))]):
+            agents, moving, conflicts, local = baseline_state(["docker"], {}, self.compose)
+        self.assertEqual(agents, {"komodo": "fixture manifest"})
+        self.assertEqual(set(moving), {"komodo-agent"})
+        self.assertEqual(set(conflicts), {"docker-api"})
+        self.assertFalse(local)

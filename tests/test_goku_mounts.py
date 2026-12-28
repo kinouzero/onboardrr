@@ -9,7 +9,6 @@ from pathlib import Path
 
 import yaml
 
-
 ANSIBLE = shutil.which("ansible-playbook", path=f"{Path(sys.executable).parent}{os.pathsep}{os.defpath}")
 MOUNT_TASKS = Path(__file__).resolve().parents[1] / "provisioning/roles/linux/tasks/mount.yml"
 
@@ -47,8 +46,10 @@ class MountWorkspaceTest(unittest.TestCase):
         }]))
 
     def run_guard(self, *flags):
-        return subprocess.run([ANSIBLE, "-i", "localhost,", str(self.playbook), *flags],
-                              cwd=self.root, env=self.environment, capture_output=True, text=True, timeout=35)
+        return subprocess.run(
+            [ANSIBLE, "-i", "localhost,", str(self.playbook), *flags],
+            cwd=self.root, env=self.environment, check=False, capture_output=True, text=True, timeout=35,
+        )
 
     def test_empty_system_workspace_is_only_removed_when_applying(self):
         preview = self.run_guard("--check")

@@ -1,7 +1,9 @@
 """Add one SSH public key as the authenticated account."""
 
 import fcntl
+import json
 import os
+import re
 import secrets
 import shlex
 import stat
@@ -28,7 +30,8 @@ def contains_key(lines, key):
     return False
 
 
-def install(key, home):
+def install(key, home, *, restrictions=None):
+    entry = key if restrictions is None else f"{restrictions} {key}"
     directory = home / ".ssh"
     directory.mkdir(mode=0o700, exist_ok=True)
     directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -56,9 +59,11 @@ def install(key, home):
                 raise ValueError("The authorized_keys file changed. Retry enrollment.")
             existing = keys.read()
             if contains_key(existing, tuple(key.split())):
+                if restrictions and entry.encode("ascii") not in existing.splitlines():
+                    raise ValueError("The archive pull key already has different restrictions.")
                 return "reused"
             separator = b"\n" if existing and not existing.endswith(b"\n") else b""
-            keys.write(separator + key.encode("ascii") + b"\n")
+            keys.write(separator + entry.encode("ascii") + b"\n")
             keys.flush()
             os.fsync(keys.fileno())
             return "created"
@@ -66,7 +71,7 @@ def install(key, home):
         os.close(directory_fd)
 
 
-def remove(key, home):
+def remove(key, home, *, restrictions=None):
     try:
         directory_fd = os.open(home / ".ssh", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -86,7 +91,7 @@ def remove(key, home):
                     or info.st_mode & 0o022 or info.st_nlink != 1 or info.st_size > 1024 * 1024):
                 raise ValueError("Unsafe authorized_keys file.")
             existing = keys.read()
-            plain = key.encode("ascii")
+            plain = (key if restrictions is None else f"{restrictions} {key}").encode("ascii")
             lines = existing.splitlines(keepends=True)
             matches = [index for index, line in enumerate(lines) if line.rstrip(b"\r\n") == plain]
             if not matches:
@@ -120,10 +125,26 @@ def remove(key, home):
         os.close(directory_fd)
 
 
+def manage_backup_key(request, home):
+    device, key = request["device"], request["public_key"]
+    if (not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", device)
+            or not re.fullmatch(r"ssh-ed25519 [A-Za-z0-9+/=]+", key)):
+        raise ValueError("Invalid archive pull public key or device.")
+    archive = home.resolve() / ".config/docker/zerobyte-sources" / device / "critical.tar"
+    escaped = shlex.quote(str(archive)).replace("\\", "\\\\").replace('"', '\\"')
+    restrictions = f'restrict,command="exec cat -- {escaped}"'
+    action = remove if request.get("remove") is True else install
+    return action(key, home, restrictions=restrictions)
+
+
 if __name__ == "__main__":
     action = remove if sys.argv[1:] == ["--remove"] else install
     try:
-        print(action(sys.stdin.read().strip(), Path.home()))
-    except (OSError, ValueError):
+        value = sys.stdin.read().strip()
+        if value.startswith("{") and action is install:
+            print(manage_backup_key(json.loads(value), Path.home()))
+        else:
+            print(action(value, Path.home()))
+    except (KeyError, OSError, TypeError, ValueError):
         print("error")
         sys.exit(1)

@@ -98,20 +98,21 @@ activation belong to the subsequent Periphery stage. Use
 
 Onboardrr assigns the `rpi` tag to a new Raspberry Pi registration and the
 `server` tag to a new Linux server registration. It creates the profile tag
-in Komodo if needed. Each new baseline stack inherits the tags of its matched
-Komodo template. Tagging preserves tags already attached to the resource.
+in Komodo if needed. Tagging preserves tags already attached to the resource.
 Re-run the provisioning command if tagging is interrupted. The pending
-checkpoint resumes tagging recorded resources before moving on.
+checkpoint resumes tagging the recorded server. If that server is missing
+or its name now belongs to another ID, Onboardrr stops. Check the original
+registration and restore its passkey before retrying.
 
 ## Enroll a Pangolin site
 
 After Periphery connects and the run reaches `komodo-stacks`, preview and
-apply the site before deploying its network stack.
+apply the site before deploying Newt in the local baseline.
 
 ```sh
 python3 -m onboardrr pangolin-enroll zero lab-pi --ssh-target zero.local
 python3 -m onboardrr pangolin-enroll zero lab-pi --ssh-target zero.local --apply
-python3 -m onboardrr komodo baseline lab-pi --apply
+python3 -m onboardrr baseline lab-pi --kind network --public-key ~/.ssh/id_ed25519.pub --apply
 python3 -m onboardrr pangolin-enroll zero lab-pi --ssh-target zero.local --apply
 ```
 
@@ -127,8 +128,8 @@ Apply uses the integration token with site read and create permissions. Set
 or set `ONBOARDRR_BAO_URL` and `ONBOARDRR_KOMODO_BAO_TOKEN_FILE`. Store the
 OpenBao token in a private file and grant `read` and `patch` on
 `komodo/data/variables`. Core must already be configured to load that record.
-Writing new credentials triggers the existing Core reload on Zero. Once
-Komodo's baseline preview sees the new secret names, apply the stacks.
+Writing new credentials triggers the existing Core reload on Zero. Preview
+the local baseline before starting Newt.
 
 For dedicated storage, set `newt_openbao_mount = "services"` in the controller
 configuration (or `ONBOARDRR_NEWT_BAO_MOUNT=services`). Provisioning and
@@ -147,7 +148,7 @@ still render an empty record and the host can be enrolled again.
 The command saves the credential pair before creating the site. A retry uses
 the saved pair and checks the site's Newt identity. If a site has a mismatched
 identity or its credential pair is incomplete, correct the configuration
-before retrying. After the network stack starts, a second apply checks that
+before retrying. After Newt starts, a second apply checks that
 the same site is online and reconciles the private host routes before
 completing the Pangolin checkpoint. If the site is still offline, rerun apply
 after Newt connects.
@@ -167,6 +168,10 @@ preserved. Pangolin grants the new resource to the organization's admin role.
 The integration token needs site listing and private resource listing,
 creation, and update permissions.
 
+Onboardrr stops before assigning routes if the site no longer matches the
+device or if the total or page size changes during an inventory read. Check
+the site identity and retry after the inventory stabilizes.
+
 Use the standalone command to preview or apply the same reconciliation for an
 already enrolled device. A retry only applies missing assignments.
 
@@ -175,69 +180,78 @@ python3 -m onboardrr pangolin-network zero lab-pi --ssh-target zero.local
 python3 -m onboardrr pangolin-network zero lab-pi --ssh-target zero.local --apply
 ```
 
-## Deploy the baseline Komodo stacks
+## Deploy the local baseline
 
-On an existing Linux host with a healthy inbound HTTPS Periphery, Auto
-verifies the existing server over trusted SSH before reusing its Komodo
-registration. It checks the endpoint IP, the installed agent's public
-key, and the existing OpenBao passkey. The workflow keeps the agent's
-deployment and data mounts and continues with the selected system
-and service operations. For a standalone preview, use
-`onboardrr komodo register DEVICE --public-key ~/.ssh/id_ed25519.pub`.
-
-If the existing Pangolin site has a generated identifier, Onboardrr can
-reuse it by matching its display name and verifying its Newt identity
-against OpenBao. If local DNS returns no IPv4 address, Pangolin and Termix
-can use the IPv4 address stored under `hosts/<device>/IP`.
+Onboardrr uses one Docker Compose project named `baseline` on Linux,
+Raspberry Pi, and NAS hosts. It writes
+`~/.docker/compose/compose.baseline.yml` on the host. The editable
+`baseline.yml` template defines the Docker proxy, Beszel Agent, its private
+socket filter, Node Exporter, and Newt. Secondary hosts also run
+`glances-agent` in the monitoring group. The deployment folds in prepared
+Periphery and OpenBao Compose agents. It also folds in the dedicated Komodo OpenBao Agent on a
+host where it was configured for Core. Review [Docker access in the local baseline](docker-access.md)
+before enabling monitoring or deployment access.
 
 ```sh
-python3 -m onboardrr komodo baseline lab-pi
-python3 -m onboardrr komodo baseline lab-pi --apply
+onboardrr baseline lab-pi --public-key ~/.ssh/id_ed25519.pub
+onboardrr baseline lab-pi --public-key ~/.ssh/id_ed25519.pub --apply
+onboardrr baseline lab-pi --kind docker --public-key ~/.ssh/id_ed25519.pub --apply
 ```
 
-The preview checks whether Komodo can reach the registered Periphery service.
-It matches `<device>-docker`, `<device>-monitoring`, and `<device>-network`
-against the existing stacks and their template names. It lists missing
-Komodo variable names and Compose environment keys without exposing values.
-Lookups cover database variables and Core's configured secret names.
-Apply requires the recorded server and the `komodo-stacks` checkpoint.
-It creates missing instances, records their ownership before deployment, and
-waits for Komodo to report each stack as running. A retry reuses existing
-instances and skips deployments that are already running.
+Use `--kind` to select `docker`, `monitoring`, or `network`. Multiple
+selections share one Compose apply operation. Use `--agents-only` to
+consolidate prepared agents without adding other services. Use `--remove` to remove
+selected local services, or omit `--kind` to remove all baseline services.
+Removal preserves Docker volumes and does not change Komodo resources.
 
-Before creating a stack, Onboardrr reads public Docker Hub tags for each
-versioned image with a `wud.tag.include`, `wud.tag.exclude`, or
-`wud.tag.transform` label. It applies the label's channel filters, handles
-Compose's escaped dollar signs, and selects the newest matching version for
-the target architecture. Preview reports changes under `image_updates`.
-Apply checks the registry again and writes the selected tags into the
-instance Compose before deployment. An unsuccessful registry lookup stops
-the command before stack creation. Mutable channel tags such as `latest`
-are resolved by Komodo's image pull. Digest pins and services with
-`wud.watch=false` keep their image references.
+Preview verifies conflicts and Compose variable names without printing
+credentials. Onboardrr prepares missing `hosts/<device>/HOSTNAME` and
+`hosts/<device>/IP` records on apply. It reads monitoring ports and the
+Beszel SSH public key from OpenBao and uses the device's existing Newt
+credentials. Set the Pangolin origin with `pangolin_url` in the controller
+configuration or `services/pangolin/URL` in OpenBao. Values needed by the
+local Compose command are stored in a private operator-owned environment file.
+The existing IP maintenance action refreshes the local baseline when a host IP changes.
 
-With OpenBao configured, baseline apply creates a missing
-`hosts/<device>/HOSTNAME` KV v2 entry with the field `value` set to the inventory
-name. It reuses an existing matching entry and creates the corresponding
-`DEVICE_HOSTNAME` variable in Komodo for the stack templates. The controller
-needs read and create on `hosts/data/+/HOSTNAME` and permission to create
-Komodo variables. Preview leaves both services unchanged.
+The Docker monitoring service publishes `DOCKER_API_PORT` on the enrolled
+host's LAN IPv4 address. It uses the bundled filter to return a limited set of
+Docker metadata for Uptime Kuma, AutoKuma, and local Glances. The Uptime Kuma
+allowlist comes from `hosts/zero/IP` and `hosts/goku/IP` in OpenBao. Only Goku
+can request AutoKuma discovery data, and Glances uses the target host's own LAN
+address. Preview requires valid private IPv4 addresses for both records and a
+Unix Docker socket on the target. Onboardrr reads the socket's group without
+changing its ownership or permissions. Reapply the Docker component on the
+enrolled hosts after either monitoring address changes.
 
-Baseline also reads `hosts/<device>/IP` in OpenBao, including when
-`DEVICE_IP` is a Komodo Core secret. If the host entry is missing, apply
-creates it from the existing Komodo variable or a single LAN IPv4 address
-resolved from the inventory target. OpenBao stores the address as a literal
-IPv4 string in the `value` field. Older `HOST_IP` records can supply this
-value when the `IP` record is missing. Apply creates the Komodo IP variable
-when Core does not already expose it. Grant `read`, `create`, and `patch` on
-`hosts/data/+/IP` and `read` on the older `hosts/data/+/HOST_IP` path.
-Separate conflicting values require review.
-Replace `DEVICE` with the uppercase device name and use underscores for
-hyphens. The Docker API proxy listens on this LAN
-address without authentication. Provide `DEVICE_NEWT_ID` and
-`DEVICE_NEWT_SECRET` in Komodo's configured secret store for the network stack.
-Pass `--primary-server NAME` if the primary Linux server is named differently
-from `zero`. The command skips the primary Linux server.
+Periphery stores its data on the host's Docker engine in `<host>_periphery_data`.
+Komodo Core stores its keys in `<host>_komodo_keys`. Both volumes use Docker's
+local storage driver with no NFS options.
+
+When the previous standard agent projects are present, Onboardrr moves
+recognized agents to the baseline with their existing keys, bind mounts,
+and named volumes. If the same agent has conflicting definitions or its
+volume is missing, compare the local manifests before retrying. Partial
+installation preserves installed services outside the selection even when
+they are absent from the current template.
+
+On migrated hosts, the top-level `x-onboardrr-preserve-services` list in
+`compose.baseline.yml` identifies services that keep their existing Compose
+definitions on subsequent baseline runs. Each name must identify a managed
+service in that file and appear only once. This keeps image pins, TLS settings,
+socket mounts, and references to existing Docker volumes intact. Use
+[Compose maintenance](#update-existing-compose-projects) for image updates.
+Removing a selected service also removes its entry from the list.
+
+When moving services out of a mixed Komodo stack, keep the remaining
+applications in Komodo. Retire only the verified baseline stack references
+for that host in the run history so later uninstalls leave those applications
+and unrelated registrations intact.
+
+If the baseline fails to start, Onboardrr attempts to restore the previous
+deployment. It preserves files changed by another operator and reports
+an incomplete rollback. Review the local Compose files, private settings,
+and running containers before retrying. Legacy Docker proxy, monitoring, or network projects must
+be retired separately if they conflict with the new services.
 
 ## Run installation or retirement automatically
 
@@ -249,25 +263,32 @@ onboardrr auto-install lab-server --select ssh --select system --select docker -
   --public-key ~/.ssh/id_ed25519.pub --apply
 onboardrr auto-install lab-pi --select wud --select beszel --apply
 onboardrr prepare lab-pi --component bluetooth --apply
-onboardrr prepare lab-pi --component goku-mounts --cifs-source //goku/compose \
-  --nfs-source goku:/onboardrr-lab-pi --apply
 onboardrr auto-uninstall lab-pi --public-key ~/.ssh/id_ed25519.pub
 onboardrr auto-uninstall lab-pi --select wud --apply
 ```
 
 The displayed order is also the execution order, including when CLI flags
 arrive in a different order. In the terminal UI, **Install Docker**
-includes registry authentication when configured, and **Configure Goku**
-includes the files, export, and both mounts. The CLI retains individual
-`--select` options for those operations. Linux presets enable SSH, system preparation,
+includes registry authentication when configured. New installations keep
+Periphery data local on Linux, Raspberry Pi, and NAS hosts. The wizard
+does not stage files or request SMB or NFS mounts on Goku.
+Linux presets enable SSH, system preparation,
 Docker, and Bluetooth. Secondary hosts also select Komodo registration,
-Goku staging and mounts, Periphery, the Pangolin site, Docker proxy,
+Periphery with local Docker storage, the Pangolin site, Docker proxy,
 monitoring agents, Newt, Pangolin routes, and final verification.
 Each is individually selectable. The direct command
-`komodo baseline DEVICE --kind docker` handles just the Docker proxy.
-The Pangolin site supplies Newt credentials to the baseline network stack.
-Sync the routes after Newt connects. Use `reconcile --only goku-files` or
-`reconcile --only linux` to verify just the staging or mount checkpoint.
+`baseline DEVICE --kind docker --public-key KEY` handles the Docker proxy component.
+For Docker proxy, monitoring agents, and Newt, supply the operator's SSH
+public key even when previewing just one component in either automatic mode.
+An automatic preview checks selection prerequisites locally. It does not
+connect to the target or confirm the ownership of a running container.
+Request `--select verify` explicitly to recheck a completed installation.
+A run with no work reports `skipped`. Failed checks and blockers stop
+application with a nonzero exit code. Optional backup warnings remain
+visible in the terminal and in the JSON report.
+The Pangolin site supplies the Newt credentials for the same Compose project.
+Sync the routes after Newt connects. Use `reconcile --through linux` to
+verify local Docker readiness and advance historical storage checkpoints.
 
 QNAP has separate QTS/Entware and Docker CLI options. Container Station
 supplies the existing engine. Initial SSH bootstrap installs Entware Python
@@ -280,13 +301,25 @@ provisioning checkpoints and skips host preparation components it already applie
 
 WUD, Dozzle, Prometheus, and Beszel can each be added or removed separately.
 The direct command is `onboardrr monitoring DEVICE --component TOOL`.
-Only the selected tool and its endpoint are checked. On QNAP, supplying
-the enrolled public key allows the selected monitoring action to start its
-missing local agent. WUD and Dozzle share the Docker telemetry endpoint.
+Only the selected tool and its endpoint are checked. The local `baseline`
+project supplies the agents for Beszel and Prometheus. Configure a separate
+authorized Docker endpoint for WUD or Dozzle before enrolling either tool.
+The baseline Docker filter serves Kuma, AutoKuma, and local Glances.
 The older CLI selections `services` and `monitoring` remain available as
 group shortcuts.
 
 Retirement stops on the first blocker and follows ownership records.
+Use [selective critical service retirement](platform-retirement.md) to
+review and archive a stopped platform project. These roles are opt-in.
+For a local Periphery-only preview, run
+`onboardrr baseline DEVICE --kind periphery --remove --public-key KEY`.
+Adding `--apply` requires all Komodo stacks on the target to be detached.
+Onboardrr checks the project and volume, removes only the managed
+`komodo-agent`, and verifies its absence before updating the manifest.
+Other services and persistent volumes stay in place. The automatic
+`--select periphery` operation reports `periphery_status` as `removed`,
+`absent`, or `stopped` for a verified legacy shutdown.
+
 By default it removes managed Linux stacks, monitoring, host bindings,
 Pangolin, and Komodo registrations and their recorded variables and Newt
 credentials. The NAS preset removes its central monitoring registration.
@@ -318,6 +351,11 @@ before reload, and redeploys WUD or Dozzle only if needed. Shared entries
 and pre-existing entries without an ownership record are preserved.
 The preview lists the owned monitoring entries. A failed removal can be
 retried with the same command.
+If another operator edits Prometheus during a failed reload, Onboardrr
+preserves the newer file. Review its contents before retrying. If Beszel
+reports a replacement system, check its ID against the recorded enrollment
+before making further changes.
+
 For a confirmed Onboardrr enrollment made before ownership tracking, use
 `retire DEVICE --apply --include-untracked-monitoring`. It verifies the
 existing entries against the device's Komodo address and ports before removal.
@@ -344,9 +382,10 @@ python3 -m onboardrr retire-host lab-pi --public-key ~/.ssh/id_ed25519.pub \
   --stop-periphery --apply
 ```
 
-The command verifies the active mounts and fstab, blocks when other
-containers are using the selected paths, and performs ordinary unmounts
-before replacing fstab. It keeps a private fstab backup on the host.
+The command inspects the local Docker socket and checks active mounts and
+fstab. It stops if the container inventory is incomplete or another
+container uses a selected path. It checks each mount again before unmounting,
+then replaces fstab and keeps a private backup on the host.
 `--stop-periphery` disables automatic restart and stops the agent whose
 Compose labels match the owned deployment file. For outbound recovery, the
 command verifies the local Compose path, device identity, and data and key
@@ -359,6 +398,39 @@ device's empty Docker bridge. Outbound recovery labels new bridges with the
 device ID and records their full Docker ID. Retirement requires both to
 match and blocks if another container uses the bridge. Older bridge records
 with only a name are preserved and require review.
+
+When retiring Goku resources, keep the Compose and data directories
+separate. Onboardrr checks the resolved locations for overlap and requires
+confirmation that the recorded host mounts are detached. It rechecks both
+managed deployment files after the SSH check and before removing either.
+
+### Retire managed OpenBao Agent credentials
+
+This is a separate, optional maintenance action. Stop the Compose and
+Komodo OpenBao agents before using it, while SSH access is still available.
+Update the controller's [Compose](../provisioning/openbao/onboardrr-compose-managed.hcl)
+and [Komodo](../provisioning/openbao/onboardrr-komodo-managed.hcl) policies
+to allow SecretID lookup on the dedicated AppRole mounts.
+
+```sh
+onboardrr retire-agent-credentials lab-pi --public-key ~/.ssh/id_ed25519.pub
+onboardrr retire-agent-credentials lab-pi --public-key ~/.ssh/id_ed25519.pub --apply
+```
+
+The preview and application check the local Docker engine over SSH.
+Onboardrr verifies ownership of both identities before revoking any
+SecretID. It saves a version-checked retirement intent in the bootstrap
+record so an interrupted operation can resume with the same command.
+Each pending identity must retain its saved SecretID accessor. If an
+accessor is missing or has changed, Onboardrr stops before revoking either
+identity. An incomplete Docker inventory also blocks retirement.
+An unmanaged or changed identity requires manual review. Revoking a
+SecretID prevents future logins with it. Existing tokens and previous
+KV versions are unaffected. To enroll again, use the OpenBao Agent
+setup with `--ensure-openbao-agent --apply`, adding
+`--require-komodo-agent` on a Komodo Core host.
+
+### Clean up shell and storage access
 
 Use `retire-shell` to clean up the Linux operator's Bash aliases before
 revoking SSH access:
@@ -476,11 +548,11 @@ opens a new fallback session. If the new session fails, the controller
 attempts to restore the entry through the original fallback connection.
 Entries with changed options or duplicates require review.
 
-## Prepare the Periphery configuration
+## Manage legacy Periphery exports
 
-The terminal UI shows `~/.docker/compose/<name>` and
-`/share/docker/komodo/data/<name>` on the selected device. It defaults to
-the dedicated NFS export `/onboardrr-<name>`. The controller reads the
+The following maintenance commands are for existing shared deployments.
+The CLI still accepts `prepare --component goku-mounts` for their mounts.
+For local installations, skip this section. The controller reads the
 Naruto reference and stages the files on Goku over trusted SSH, with no
 controller-side mount required. Set `goku_host` in the controller settings
 to select a different NAS SSH endpoint.
@@ -546,51 +618,90 @@ identifier label.
 
 ### Start Periphery on a new device
 
-At the Periphery checkpoint, choose **Start and verify Periphery** in the terminal
-interface and apply the action. The equivalent CLI command is:
+At the Periphery checkpoint, choose **Start and verify Periphery** in the
+terminal interface or run:
 
 ```sh
-onboardrr periphery-recover lab-pi --bootstrap --apply --public-key ~/.ssh/id_ed25519.pub \
-  --cifs-source //goku.example.org/compose --nfs-source goku.example.org:/onboardrr-lab-pi
+onboardrr reconcile lab-pi --through linux --apply --public-key ~/.ssh/id_ed25519.pub
+onboardrr periphery-recover lab-pi --bootstrap --apply --public-key ~/.ssh/id_ed25519.pub
 ```
 
-Bootstrap requires the Komodo server created by the current run and the Goku
-mounts. It reads the staged `template.env` to verify device identity, detects
-the Komodo Core version, and pairs the host-local agent using its X25519 key.
-The private key stays on the device and the agent connects to Core over TLS.
-Retry the same action if startup is interrupted before the checkpoint advances.
+Bootstrap requires the Komodo server created by the current run. It detects
+the Core version and pairs its host-local agent using an X25519 key. The
+private key stays on the device and the agent connects to Core over TLS.
 
 ### Recover an outbound Periphery agent
 
 After reinstalling Linux, verify the new SSH host key, enroll the operator
-key, run the SSH preflight, and prepare Docker and the persistent Goku
-mounts. Then preview and apply outbound recovery:
+key, run the SSH preflight, and prepare Docker. Then preview and apply recovery:
 
 ```sh
-python3 -m onboardrr periphery-recover lab-pi --expected-version 2.3.4 \
-  --known-hosts ~/.ssh/onboardrr-known-hosts --public-key ~/.ssh/id_ed25519.pub \
-  --cifs-source //goku.example.org/compose --nfs-source goku.example.org:/onboardrr-lab-pi
+onboardrr periphery-recover lab-pi --expected-version 2.3.4 --public-key ~/.ssh/id_ed25519.pub
 ```
 
-Use the Komodo API environment supplied for registration. The command
-reuses the outbound server identified in run history. Provide its verified
-`--server-id` if history cannot identify a single server. It validates the
-two mounted Goku references, including the device identity in
-`.env` or `template.env`, and
-pins the Core public key obtained from the configured HTTPS API.
+Use the Komodo API connection supplied for registration. The command
+reuses the outbound server recorded in run history. Supply its verified
+`--server-id` if the history is ambiguous. If the original private key was
+lost, add `--replace-agent-key` to update that offline server's public key.
+Recovery checks the agent's mounted key directory. The Compose directory
+must match the initial inspection during preparation and startup. Onboardrr
+verifies that Komodo saved the key before enabling a newly registered server
+and checks it again after activation. If the agent reports a different key
+at startup, recovery stops without advancing the run.
+Periphery uses a local Docker volume and its outbound connection to Core.
 
-Use `--apply` to start an absent agent or verify and reuse a running one.
-If the original private key was lost, add `--replace-agent-key` to authorize
-updating only that offline server's public key. The new private key stays
-on the device. Re-run the same command after an interruption to reuse the
-staged key and finish starting the agent.
+### Migrate installed Komodo storage to local Docker
 
-Recovery uses a private local Compose file and an outbound-only agent with
-no published port. On success it records the verified registration,
-Goku files, Linux mounts and Periphery connection and resumes at
-`komodo-stacks`. Continue with the existing baseline and Pangolin steps.
+Use **Maintenance → Move Komodo storage to local disk** or preview the
+operation for a host with:
+
+```sh
+onboardrr localize-storage lab-pi --public-key ~/.ssh/id_ed25519.pub
+```
+
+Add `--apply` to perform the migration. Onboardrr verifies the recorded
+Compose project and the deployed environment, stops the affected services
+during the copy, compares the copied data, and recreates only those services.
+On a Core host it also migrates the Core keys. The original volumes and
+NAS data are preserved. The previous manifest is saved beside the active
+file with the `.before-local-storage` suffix. A failed copy or restart
+normally restores the old deployment. If the manifest changes during a
+failed restart, Onboardrr preserves the edit, the backup, and the new
+volumes for manual review.
+
+Each destination volume receives an `io.onboardrr.storage-migration` label
+specific to that migration. Onboardrr checks ownership before copying data,
+after recreating the services, and before removing a volume during rollback.
+If another process replaced the volume, inspect it before retrying. Avoid
+changing Docker volumes while a migration is running.
 
 ## Enroll devices in central monitoring
+
+### Manage Glances
+
+Deploy the local monitoring group on the secondary host first. Select
+**Glances agent and registration** in the automatic install checklist to
+register the agent with the hub. Both hosts must be connected to Komodo.
+Verify their OpenBao IPv4 aliases and grant the controller read access to
+`services/glances/PORT`.
+
+```sh
+onboardrr monitoring lab-pi --component glances --public-key ~/.ssh/id_ed25519.pub
+onboardrr monitoring lab-pi --component glances --public-key ~/.ssh/id_ed25519.pub --apply
+onboardrr monitoring lab-pi --component glances --remove --apply
+```
+
+Onboardrr checks the running agent and its Compose file over SSH. For a
+local baseline agent, enrollment updates the static list and gateway route
+in `ONBOARDRR_MONITORING_STACK` (default `zero-monitoring`) and verifies
+the route from the LAN. It leaves the host's Komodo stacks untouched.
+If the local agent is missing, start the monitoring group before retrying.
+Older hosts without a local baseline can still use Komodo's
+`stack-monitoring` template.
+
+Removing a local agent's registration only clears hub entries recorded as
+created by Onboardrr. The local agent remains in the baseline. Existing
+operator-managed registrations are preserved.
 
 Set `ONBOARDRR_MONITORING_HOST` to the SSH host running the central tools,
 and `ONBOARDRR_BESZEL_URL` to the Beszel HTTPS origin. The SSH alias must
@@ -602,20 +713,15 @@ something other than `zero-monitoring`. These settings also accept
 `config.toml`.
 
 Use the controller's OpenBao deployment token to read
-`services/beszel/onboardrr`. This record contains
+`onboardrr/deployments/monitoring`. This record contains
 `beszel_identity` and `beszel_password` for a Beszel user allowed to add
 systems. When the password already lives in `services/beszel/PASSWORD`,
 omit `beszel_password` and grant the controller read access to that field.
-To bootstrap monitoring containers on a fresh QNAP NAS, supply the hub's
-OpenSSH public key as `beszel_agent_key` or grant the controller read access
-to the existing key at `services/beszel/AGENT_KEY`.
 
-After Linux baseline stacks and Pangolin are ready, `verify --apply`
-enrolls the device before closing the run. NAS `prepare --apply` enrolls
-the device after Container Station preparation. On a fresh NAS it starts
-Beszel Agent, Node Exporter and a read-only LAN Docker proxy. A retry
-reuses its managed Compose project. Existing reachable agents are reused,
-and partial deployments without a managed project require review.
+On Linux and NAS, deploy the Docker proxy and monitoring agents in the
+local baseline before central enrollment. `verify --apply` can enroll
+the device before closing the run. The automatic workflow enrolls each
+selected integration separately after verifying the host.
 
 ```sh
 onboardrr monitoring lab-pi
@@ -666,6 +772,130 @@ An existing matching SSH entry is reused. Auto uninstallation and
 `onboardrr termix DEVICE --remove --apply` remove only the entry marked
 with the device's Onboardrr identity. Termix retains the shared credential.
 
+## Authentik logical replication
+
+Use `install-stack authentik <device> --topology authentik-logical-publisher`
+on the PostgreSQL publisher. Provide `AUTHENTIK_LOGICAL_RELAY_IP` on its
+default Docker network and set `AUTHENTIK_LOGICAL_REPLICA_FIRST_CIDR`
+and `AUTHENTIK_LOGICAL_REPLICA_SECOND_CIDR` to the wired replica addresses.
+The relay binds port 46433 on the host's LAN IP and passes PostgreSQL
+TLS through to the publisher. Provision the publisher's PostgreSQL
+authentication rules before enabling the relay.
+
+The relay resolves `authentik-postgres` through Docker's embedded DNS and
+refreshes the backend when the container address changes. It can start
+before the publisher has a DNS record, and disconnects existing sessions
+when health checks mark the publisher down. Keep exactly one authoritative
+publisher advertising that name on the enrolled network.
+
+For an authorized update of an existing relay, save the currently mounted
+configuration and its permissions. Check the candidate with `haproxy -c`
+using the relay's pinned image and existing replica CIDRs. Onboardrr
+reports existing asset differences for review. After approval, replace
+the mounted file and recreate only `authentik-logical-relay` in its existing
+Compose project to pick up the replacement inode. Expect a brief replication
+reconnect. Check TLS and WAL progress on both replicas, and confirm rejection
+from an unapproved source. If validation fails, restore the saved file and
+recreate only the same relay. Leave the PostgreSQL publisher and the
+application writer relay in place during this update.
+
+Use `install-stack authentik <device> --topology authentik-logical-replica`
+on each standby. Set `AUTHENTIK_LOGICAL_REPLICA_ROOT` to the SSD
+directory, with separate `database` and `socket` directories and a private
+`credentials/replica-admin-password` from OpenBao. The database mount
+parent must be traversable by the image's PostgreSQL user. Keep the
+containing host directory private. Apply initializes a socket-only
+PostgreSQL 16 instance. Load the publisher schema and install the
+subscription as separate steps. These topologies do not grant any
+standby write authority or alter the Authentik routes.
+
+The replica uses peer authentication for the local PostgreSQL administrator.
+Run maintenance commands with `docker exec -u postgres`. Only the application
+role can authenticate to the Authentik database with SCRAM on this socket.
+Keep that role at `NOLOGIN` until the node has exclusive writer authority.
+
+Use `install-stack authentik <device> --topology authentik-logical-standby`
+to stage the server and worker. Set `AUTH_ORIGIN_ROOT` to the directory
+containing media, custom templates and the rendered application files.
+The logical standby uses the replica's local socket. The recovery profile
+requires the private, short-lived file `/run/onboardrr-authentik/armed`
+containing the application password from OpenBao. Revoke the SQL role,
+terminate its sessions and remove the application containers before
+removing this file. Unlinking a mounted file alone cannot revoke access.
+
+Use `install-stack authentik <device> --topology authentik-writer --stage-only`
+on the primary. Reserve `AUTHENTIK_WRITER_IP` on the default network.
+Set `AUTHENTIK_ADMISSION_DIR` to a private directory with the two reviewed
+modules `admission_gate.py` and `failover_authority.py`, the read-only voter
+client files, `authentik.json` and the node's `generation.json`. Use container
+paths under `/admission`, the cluster ID, three distinct HTTPS endpoints,
+the `authority-reader` identity, and the key `/homelab/failover/authentik`.
+The internal readiness endpoint listens on `0.0.0.0:8080`. Neither service
+publishes ports. The check starts closed and dropping authority disconnects
+existing relay clients.
+
+Before switching clients, restrict PostgreSQL access to the application
+role over TLS through this relay's single address and reject direct access.
+Configure both clients to verify the database certificate. Check actual
+SQL session termination and pending transactions independently before promotion.
+The relay does not grant etcd permissions, create a writer or promote a database.
+Run `ONBOARDRR_TEST_WRITER=1 python -m unittest discover -s tests -p test_authentik_writer.py`
+to exercise active connection loss on an internal network using preloaded images.
+
+## Critical-service failover quorum
+
+Select the optional `failover-quorum` role for an enrolled voter or use
+`install-stack pangolin <device> --topology failover-quorum`. A voter can
+run on a Linux server, Raspberry Pi, or a supported Container Station NAS.
+The role runs a pinned upstream etcd image as a local Compose project.
+Komodo does not own it.
+
+Stage all voters with `--apply --stage-only` after provisioning member
+certificates, an empty private data directory for a new cluster, and the
+`failover-quorum.env` OpenBao Compose cache. Set `FAILOVER_BIND_IP`,
+`FAILOVER_ETCD_MEMBERS`, `FAILOVER_ETCD_PEER_NAMES`, `FAILOVER_ETCD_TOKEN`,
+`FAILOVER_ROOT`, and `FAILOVER_UID_GID` for each voter. Use the same
+membership and cluster token for the whole cluster and unique peer
+private keys. Bind LAN ports 52379 and 52380 only to the enrolled member
+address. Start the staged members together on first bootstrap so etcd can
+form a majority. Verify quorum and initialize etcd authentication before
+enrolling application checks. Preserve the member data directory when
+reapplying the role.
+
+For a protected Komodo Core, set `KOMODO_CORE_NETWORK` and
+`KOMODO_FENCE_RUNTIME_DIR=/run/onboardrr-komodo` in the existing
+OpenBao-rendered Compose environment after installing the host fence.
+The Docker network must use the `komodo-ha` Linux interface and contain
+only the Core and its database containers. Keep Periphery on the shared
+host network and migrate it to the existing outbound connection model.
+Qualify the primary backend and recovery publisher against the guarded
+paths before moving the Core.
+
+The `komodo-standby` role includes a UNIX relay gated by a read-only
+admission probe. Set `KOMODO_ADMISSION_DIR` to the private probe directory
+and `KOMODO_ADMISSION_ENDPOINT` to the bridge gateway and probe port
+selected in `standby-gate.json`. The host-network probe binds only that
+gateway so the relay can reach it from the internal default network.
+Keep the bound inputs private and stage the role against a verified
+standby generation before enabling recovery.
+
+For the Pangolin primary, set
+`PANGOLIN_FENCE_RUNTIME_DIR=/run/onboardrr-pangolin` after installing the
+native host fence. Onboardrr checks the readiness marker and configures
+both Gerbil and Traefik to wait for it before listening.
+Set `PANGOLIN_INGRESS_DNS` in the rendered Compose environment when
+Gerbil needs an explicit resolver for the shared Gerbil and Traefik
+network namespace. Verify that the resolver answers the Traefik plugin
+hostname before recreating ingress.
+
+For direct Docker bridge fencing, keep the same default network and
+provide fixed `PANGOLIN_APP_MAC`, `PANGOLIN_GERBIL_MAC`,
+`PANGOLIN_DATABASE_MAC`, and `PANGOLIN_SQL_RELAY_MAC` values
+in the host's rendered environment. Match each value to its service's
+root-owned enrollment under `/run/onboardrr-pangolin/direct-endpoints`.
+Use the ingress marker on the standby as well. The replica template
+records PostgreSQL diagnostics in private, rotating UTC JSON logs.
+
 ## Update existing Compose projects
 
 In **Maintenance**, choose **Update Compose files via WUD**.
@@ -690,8 +920,8 @@ environment, including the OpenBao Agent cache when configured.
 It requires the changed services to match a running local Compose project
 and leaves unrelated services alone. If a deployment fails after the files
 are written, the output lists the saved files and the failed project.
-Reapplying can deploy an already-saved tag when WUD still advertises the
-update for the running container.
+Repeat the same selection and deployment mode to [resume a Compose update](compose-recovery.md).
+The journal preserves the chosen tags even when WUD has moved on.
 
 For the Komodo database, select `compose.komodo.yml`. WUD tracks both
 images, and the preview waits for compatible FerretDB and DocumentDB tags
@@ -699,8 +929,9 @@ on the same PostgreSQL major version. Applying stops Komodo Core and
 FerretDB, starts PostgreSQL with the selected DocumentDB image, and updates
 and verifies the installed DocumentDB extension before starting FerretDB
 and Core in order. If a step fails, reapply the action to resume the saved
-pair. The deployed-project shortcut directs database updates to this
-file-based action.
+pair. While that upgrade is pending, the deployed-project shortcut cannot
+restart Komodo. Resume with `compose.komodo.yml` to complete the database
+checks first.
 
 ### Update by deployed project name
 
@@ -708,6 +939,11 @@ Onboardrr discovers running Compose projects through Docker on the selected
 host. Its SSH operator needs access to Docker, the recorded Compose files,
 and their environment files. Projects stored exclusively in Komodo are
 skipped and reported with the reason.
+
+With `--all --apply`, Onboardrr continues with the remaining projects after
+a project fails. The command exits with a nonzero code if any project failed.
+Check the `projects` section for each outcome before retrying. A `partial`
+report with only skipped sources does not cause a nonzero exit.
 
 ```sh
 onboardrr compose-update lab-pi --all --public-key ~/.ssh/id_ed25519.pub
@@ -718,7 +954,11 @@ Set the WUD HTTPS origin in `services/wud/onboardrr` as `url`, in the
 controller settings as `wud_url`, or with `--wud-url`. Use an `api_token`
 in the WUD record, or configure its `username` for Basic authentication
 with the existing `services/wud/PASSWORD` record. The
-`ONBOARDRR_WUD_TOKEN` environment override takes precedence.
+`ONBOARDRR_WUD_TOKEN` environment override takes precedence. An environment
+token uses the controller's WUD origin, falling back to the URL in OpenBao.
+Credentials from OpenBao use its recorded URL, falling back to the controller
+origin. A one-off `--wud-url` request is anonymous unless the hostname and
+HTTPS port match that configured origin.
 
 WUD suggestions apply when the watched container and tag still match.
 `--files-only --apply` validates and writes the image overrides beside the
@@ -740,7 +980,10 @@ paths to additional environment files. Use absolute paths on the target.
 
 For the Raspberry Pi and Linux server profiles, `prepare --apply`
 provisions OpenBao Agent when selected in **Auto** or when run with
-`--ensure-openbao-agent --apply`. Onboardrr uses the existing controller
+`--ensure-openbao-agent --apply`. When explicitly applying
+`--component openbao-agent`, supply the agent configuration or use
+`--ensure-openbao-agent`. Otherwise the step remains incomplete.
+Onboardrr uses the existing controller
 connection to create a missing host AppRole and bootstrap record. At
 initial controller setup, enable the dedicated `onboardrr-compose` AppRole
 mount, install the [host policy](../provisioning/openbao/onboardrr-compose-host.hcl)
@@ -750,6 +993,11 @@ to the controller policy. Agents can read their own project records and their ow
 passkey, which renders directly into the cache. If no project or Periphery
 record exists yet, the agent renders the device's hostname as a local
 defaults file.
+
+Onboardrr checks the project list returned by OpenBao and validates the
+agent configuration before adding a project to the bootstrap record. If
+the record marks a Komodo identity as retired but still contains its
+SecretID, resolve the conflicting retirement state before retrying setup.
 
 Existing deployments can still use `ONBOARDRR_BAO_AGENT_TOKEN_FILE`. Provide
 a private token file with the
@@ -807,9 +1055,11 @@ The shared `~/.config/docker/openbao/compose.env` supplies `URL_BAO`,
 uses the primary IPv4 address detected by Ansible, falling back to an IPv4
 inventory address, and defaults to Docker API port `2380`. Override the IP
 or port in the bootstrap record, or set `ONBOARDRR_DOCKER_API_PORT` on the
-controller to override the default port. Kuma uses `/var/run/docker.sock`
-on `zero` and the generated TCP address on the other hosts. Both agent
-variants belong to the Docker Compose project `secrets` and use the
+controller to override the default port. AutoKuma Docker labels carry the
+host name and IPv4 address, for example `"zero", "192.0.2.12"`. The
+AutoKuma `docker` snippet selects TCP and adds the shared Docker API
+port. Configure the same published API port on every monitored host.
+Both agent variants belong to the Docker Compose project `secrets` and use the
 `docker.stack: secrets` label. Preparation starts only the requested agent
 service within that project. The generated Compose file includes the host
 name, Homepage URL, and Kuma connection details so the labels resolve when
@@ -838,6 +1088,7 @@ directory, run:
 
 ```sh
 dcu
+dcu baseline --dry-run
 dcu komodo --dry-run
 dcu --project-name my-project --pull always
 ```
@@ -860,20 +1111,100 @@ what Compose would change.
 When Periphery is deployed from `compose.komodo.yml`, `dcu komodo` reuses its
 installed project's environment.
 
+From `~/.docker/compose`, run `dcu baseline --dry-run` to preview the
+common services, then `dcu baseline` to start them. The launcher loads
+available OpenBao environments for `config`, the host, `komodo`, and
+`baseline` in that order. The operator's private settings in
+`~/.config/onboardrr/platform/baseline.env` come last. Keep this file
+readable only by its owner (mode `0600`).
+
 Onboardrr writes generated files directly in `~/.docker/compose`.
-`compose.komodo.yml` contains outbound Periphery or the complete Komodo project
-when Komodo Core is selected. `compose.openbao.yml` contains the Compose Agent
-and also contains the Komodo Agent when Core is installed. The OpenBao project
-name remains `secrets`, including when launched with `dcu openbao`. Keys,
-AppRole credentials, and rendered secrets stay in their private directories.
+`compose.baseline.yml` contains Periphery and the OpenBao agents alongside
+the other common services. `compose.komodo.yml` contains the optional Core
+and database services. The optional OpenBao server uses `compose.openbao.yml`
+and the Compose project name `secrets`, including when launched with
+`dcu openbao`. Keys, AppRole credentials, and rendered secrets stay in their
+private directories.
+
+### Edit the Compose templates
+
+The controller reads new manifests from
+[`provisioning/templates/compose`](../provisioning/templates/compose).
+
+| File | Used for |
+| --- | --- |
+| `authentik.yml`, `komodo.yml`, `pangolin.yml`, `openbao.yml` | Platform stack installation |
+| `baseline.yml` | Common Docker proxy, monitoring agents, Newt, Periphery, and both OpenBao agents |
+| `komodo-recovery-receive.yml` | Komodo recovery receiver, with the recovery script supplied by the site |
+| `pangolin-upstreams.yml` | Authentik and OpenBao Traefik services in the existing Komodo network stack |
+
+Use the upstreams as a fragment of the existing network project. Set
+`${HOME}` to the target user's home and supply the host network name and IP
+through `${HOSTNAME}` and `${HOST_IP}`. The two private listeners default to
+18480 (`AUTHENTIK_UPSTREAM_PORT`) and 18280 (`OPENBAO_UPSTREAM_PORT`).
+Each reads its own dynamic configuration. Neither publishes a host port.
+The SQL relay for Pangolin replicas uses the shared
+[`pangolin-logical-relay.cfg`](../provisioning/templates/platform/pangolin-logical-relay.cfg).
+
+Define each service as a YAML mapping. Each explicit key must be unique
+within its mapping. You can override a value inherited through a YAML merge.
+When customizing `baseline.yml`,
+retain the agents and named volumes needed for your installation.
+OpenBao setup requires both agent definitions and their images. Keep the
+Core-specific Periphery settings for hosts running Komodo Core.
+
+The Goku preparation step handles the Periphery data directory and its
+NFS export. Periphery and OpenBao setup may generate bootstrap manifests
+from `baseline.yml` before the baseline is deployed. Host paths use `${HOME}`
+and host identity uses `${HOSTNAME}`. The `docker.stack` label matches the
+final Compose project name. The managed services set `komodo.skip` to an
+empty value.
+
+New deployments use WUD's observed image versions when the repository,
+platform, and tag filters match. For a new image without a matching WUD
+watcher, Onboardrr selects the newest compatible versioned tag from Docker
+Hub or GitHub Container Registry. It applies the template's WUD tag rules.
+When the template specifies a version, filter variables such as
+`${major}` use that version even when WUD watches a different release
+on another host. Onboardrr resolves the whole project before applying
+the image changes. Give each service a separate inline image reference
+when updating existing YAML files.
+
+New standalone installations use PostgreSQL 18 on Bookworm for Authentik,
+19 on Alpine 3.24 for Pangolin, and 19 on Bookworm for OpenBao's optional
+PostgreSQL backend. The templates track patch releases within each major.
+They mount the host's `db` directory at `/var/lib/postgresql` so the image
+can create its own versioned data directory. Migrate older clusters with
+`pg_upgrade` or a verified dump and restore before switching versions.
+The enrolled Authentik topology defaults to PostgreSQL 16. The replicated
+Pangolin topology and Komodo DocumentDB default to PostgreSQL 17. See the
+[PostgreSQL 18 staging roles](#stage-postgresql-18-for-authentik-and-pangolin)
+for the separate Authentik and Pangolin migration manifests.
+
+Edit the service definitions and use Preview in the corresponding action.
+Keep the project and service names expected by the action. Keep deployment
+values and credentials in OpenBao and reference them with `${VARIABLE}`
+placeholders. Editing a template does not update a running stack by itself.
+The installer still checks existing manifests before replacing them.
+
+A checkout uses these files immediately with `python -m onboardrr`. To use
+the same directory with the installed command, set this in
+`~/.config/onboardrr/config.toml`:
+
+```toml
+compose_templates_dir = "/absolute/path/to/onboardrr/provisioning/templates/compose"
+```
+
+`ONBOARDRR_COMPOSE_TEMPLATES_DIR` overrides that setting. Without an
+override, a packaged installation uses its bundled templates.
 
 ### Install a platform stack
 
 Choose **Install OpenBao Server**, **Install Authentik**, **Install Komodo Core**, or **Install Pangolin**
 in the TUI, or preview with `onboardrr install-stack STACK DEVICE --public-key
 ~/.ssh/zero.pub`. Use `--apply` to prepare OpenBao and deploy the stack. The
-reference comes from `/share/compose/zero/docker-compose.STACK.yml` on the
-primary NAS. The installer saves `compose.STACK.yml` and reads its variables
+reference comes from the local Compose template directory. The installer
+saves `compose.STACK.yml` and reads its variables
 from the private OpenBao cache. Add stack-specific variables to
 `hosts/<device>/compose/<stack>` in split KV mode. The preview names missing
 variables. Restore the Pangolin configuration before applying its stack.
@@ -883,17 +1214,19 @@ fields, and environment variables alphabetically. The installer keeps
 healthcheck commands inline and reuses the stack's default network. Traefik
 shares Gerbil's network namespace.
 
+The Authentik server and worker run without the host Docker socket. Use
+the embedded outpost or deploy external outposts manually. Automatic
+Docker outpost management requires a separate, restricted integration.
+
 The Pangolin publications use `PANGOLIN_HTTP_PORT`, `PANGOLIN_HTTPS_PORT`,
 `PANGOLIN_WIREGUARD_PORT`, and `PANGOLIN_EXTRA_UDP_PORT`. Set these in the
-OpenBao Compose environment to override the ports from the NAS reference.
-The generated platform environment supplies the reference values when an
-override is absent.
+OpenBao Compose environment to override the ports from the Pangolin template.
+The generated Compose expressions use the template's port values as defaults.
 
-When generating a platform stack, Periphery, or an OpenBao agent, Onboardrr
-checks the target's local Docker engine for an Uptime Kuma container. A
-present container selects the `socket` macro, including when stopped.
-Otherwise it selects `tcp` using the target's IP and the configured Docker
-API port. The check runs when Onboardrr generates the Compose manifest.
+Onboardrr generates the same AutoKuma Docker label for platform stacks,
+Periphery, OpenBao agents, and baseline services. The label supplies the host
+name and its IPv4 address. The AutoKuma snippet uses the shared Docker API
+port to build the TCP endpoint.
 
 
 Authentik, Komodo Core, and Pangolin are available for every profile. OpenBao
@@ -903,7 +1236,7 @@ available on NAS.
 
 Select **Install OpenBao Server** or run
 `onboardrr install-stack openbao DEVICE --public-key ~/.ssh/zero.pub`.
-The installer reads `/share/compose/zero/docker-compose.secrets.yml` and
+The installer reads the `openbao.yml` template and
 adds OpenBao Server and PostgreSQL to `compose.openbao.yml`, preserving any
 agents already configured. The Compose project is named `secrets`.
 Applying starts the server and database. An agent refresh preserves both
@@ -922,18 +1255,241 @@ and controller access are available.
 
 Komodo prepares its dedicated OpenBao Agent before starting Core and embeds
 the rendered configuration and watcher mounts in `compose.komodo.yml`.
-For fresh Raspberry Pi installations and hosts whose CPU lacks the features
-required by current MongoDB images, Onboardrr uses FerretDB and PostgreSQL
-DocumentDB. Supply `POSTGRES_PASSWORD` through the host's OpenBao Compose
-environment for Core, FerretDB, and PostgreSQL. Existing databases retain their
-backend and require a compatible restore when moved to different hardware.
-FerretDB and DocumentDB are pinned as a pair and tracked by WUD.
+The template includes FerretDB and PostgreSQL DocumentDB on every profile.
+New installations store FerretDB state in the local Docker volume
+`${HOSTNAME}_ferretdb_state`. The image initializes the writable `/state`
+directory. A nonempty local `~/.config/docker/komodo/db/ferretdb` keeps
+its existing bind mount. Inspect any conflict before moving that directory.
+Supply `POSTGRES_PASSWORD` through the host's OpenBao Compose environment.
+Onboardrr checks for legacy MongoDB data and requires a migration before
+replacing it. It selects matching FerretDB and DocumentDB releases on the
+PostgreSQL 17 channel. Outbound Periphery installed separately uses the
+version reported by its registered Komodo Core.
 For hosts without an existing Core AppRole, enable `onboardrr-komodo` once,
 install the [Core policy](../provisioning/openbao/onboardrr-komodo-core.hcl),
 and add the [managed Core rules](../provisioning/openbao/onboardrr-komodo-managed.hcl)
 and updated [Compose bootstrap rules](../provisioning/openbao/onboardrr-compose-managed.hcl)
 to the controller policy. Each subsequent Core installation issues its host
 identity automatically.
+
+### Deploy replicated platform services
+
+Critical services are opt-in. The wizard and `auto-install --select` use the
+same presets. On the four enrolled hosts the matching preset runs
+`platform-sync`. The inventory name and profile must agree. Onboardrr checks
+the current Compose projects and their owners, including the original SQL
+relays and ingress. It preserves the operating role of each standby.
+PostgreSQL 18 activation checks the approved image before and after startup.
+When Docker reports a digest, it must match the approved digest. When Docker
+reports only a tag, the check compares the exact image name and tag.
+
+| Preset | Enrolled host | Role |
+| --- | --- | --- |
+| `platform-primary` | Zero, Linux server | Authentik and Pangolin PostgreSQL 18 primaries, Komodo Core, OpenBao Raft, quorum and relays |
+| `platform-replica` | Fly, Raspberry Pi | PostgreSQL 18 replicas, Raft snapshots, relays, handoff and parked applications |
+| `platform-recovery` | Naruto, Raspberry Pi | Replica services, a parked Komodo standby and a quorum voter |
+| `platform-quorum` | Goku, primary NAS | Local failover quorum voter |
+
+Use **Maintenance → Check enrolled services and PostgreSQL 18** for a
+remote preview. An automatic installation preview only lists the selection.
+
+```sh
+onboardrr platform-sync fly --public-key ~/.ssh/zero.pub
+onboardrr platform-sync fly --public-key ~/.ssh/zero.pub --activate-pg18 fly
+```
+
+The second preview checks the resolved PostgreSQL configurations against
+existing containers. Only after restoring the databases, verifying the
+replication state and confirming exclusive write authority, add `--apply`
+to start missing or stopped databases. This requires the pinned images
+and data mounts, reviewed manifests and healthy prerequisites. An enrolled
+host with all its recovery definitions in local Compose can run this check
+while Komodo is offline. During a partial migration the controller still
+checks each remaining Komodo snapshot. Compose cannot build, pull images, recreate
+containers or start dependencies in this operation. Running services are
+preserved. The controller never promotes a replica.
+
+### Operate adopted recovery projects
+
+Keep each project in its own `~/.docker/compose/compose.PROJECT.yml` file.
+From that directory, `dcu PROJECT` uses the project's private
+`~/.config/onboardrr/recovery-env/PROJECT.env` when present. Keep both
+files owned by the operator with mode `0600` and a single hard link. The
+environment file can contain a comment when there are no external inputs.
+Provision those inputs separately when rebuilding a device. Zerobyte
+includes the approved manifest in the critical archive and excludes the
+private environment file.
+
+Use `docker compose --env-file "$HOME/.config/onboardrr/recovery-env/PROJECT.env" -f compose.PROJECT.yml --profile '*' config --quiet`
+to check all profiles without starting any containers. Leave parked
+services stopped. The local Komodo standby requires an explicit
+`--profile recovery` in addition to the failover procedure below.
+
+Before removing an old Komodo definition, disconnect its server and
+swarm assignments and verify that it references an unused Compose project
+name. Deleting a connected stack can tear down the running project.
+Check container IDs and health again after removing the definition.
+An adopted container may retain its previous Compose labels until a
+planned recreation. The WUD file updater checks the old host and project
+path before using the matching local manifest. It refuses to resume a
+stopped recovery service.
+
+For offline recovery, follow the [isolated restore procedure](zerobyte-restore.md)
+and pass the resulting directory to `platform-sync --restore-dir DIRECTORY`.
+This stages only missing, approved local files. It cannot be combined with
+database activation. Komodo-managed services keep their existing owner.
+Review [changes to their recovery copies](zerobyte-coverage.md#refresh-komodo-recovery-copies)
+before resuming.
+
+For other inventory names, the presets expand to individual installation
+roles. PostgreSQL 18 projects are [staged for a supervised cutover](#stage-postgresql-18-for-authentik-and-pangolin).
+Use `install-stack --topology` to select an individual role. A manual install
+or adoption cannot replace a different approved manifest.
+
+| Platform | Role | What it prepares |
+| --- | --- | --- |
+| OpenBao | `openbao-raft` | One Raft voter, using its local TLS and seal material |
+| OpenBao | `openbao-snapshot` | Encrypted snapshots using the local SSD and a scoped AppRole |
+| Authentik | `authentik-ha` | One application and database member with a TLS etcd voter, Patroni, and the two Authentik processes |
+| Authentik | `authentik-logical-primary` | Existing primary database, server, worker and encrypted snapshot service |
+| Authentik | `authentik-logical-publisher` | TLS pass-through to the PostgreSQL publisher from two wired replica addresses |
+| Authentik | `authentik-logical-replica` | Socket-only PostgreSQL subscriber on the local SSD |
+| Authentik | `authentik-logical-standby` | Parked application server and worker on a logical subscriber |
+| Authentik | `authentik-writer` | Quorum-controlled application SQL relay on the primary |
+| Authentik | `authentik-quorum` | The third etcd voter and its local OpenBao Agent |
+| Komodo | `komodo-standby` | A parked Core with FerretDB, PostgreSQL DocumentDB, and its private ingress |
+| Komodo | `komodo-standby-oidc` | The parked standby with an issuer-only TLS relay for Authentik |
+| Komodo | `komodo-recovery-publish` | Periodic publication of the encrypted recovery kit from the Core host |
+| Komodo | `komodo-recovery-receive` | TLS receiver on a recovery host's LAN address and SSD |
+| Pangolin | `pangolin-primary` | The logical publisher, primary SQL relay, and public ingress as three existing Compose projects |
+| Pangolin | `pangolin-replica` | An initialized logical subscriber and its host-local SQL relay |
+| Pangolin | `pangolin-standby` | A parked Pangolin, Gerbil, Traefik, and error-page stack |
+| Pangolin | `platform-handoff` | Follow the first confirmed Pangolin transfer with Authentik on Fly and Komodo on Naruto |
+
+The optional handoff role requires a pre-enrolled host helper. Set
+`HANDOFF_ROOT` through the OpenBao Compose cache. Its private `controller`
+directory supplies the Python controller, admission reader, authority
+module and UID 1000 passwd entry. The separate `identity` directory holds
+the node configuration, pinned SSH host key, restricted loopback key,
+TLS files and service-specific quorum password. Onboardrr checks these
+inputs before starting the read-only container. It does not grant quorum
+permissions, mount the Docker socket or authorize a return to Zero.
+
+The existing **Install Komodo Core** action generates the primary Core
+and its FerretDB database. Select the kit publisher on that host and a
+receiver on each recovery host. The current worker and transfer inputs
+determine the recipient hosts. The publisher runs immediately on startup
+and then every `KOMODO_RECOVERY_INTERVAL_SECONDS` seconds, defaulting to
+86400. Disable the previous scheduled publisher before enabling this
+service. For a receiver transfer, stop the old receiver before assigning
+its LAN port to the local Compose project.
+
+```bash
+onboardrr install-stack authentik fly --topology authentik-ha --public-key ~/.ssh/zero.pub
+onboardrr install-stack pangolin naruto --topology pangolin-replica --public-key ~/.ssh/zero.pub --apply
+onboardrr install-stack pangolin naruto --topology pangolin-standby --public-key ~/.ssh/zero.pub --apply
+onboardrr auto-install naruto --select platform-recovery --public-key ~/.ssh/zero.pub
+```
+
+The preview checks the rendered environment and reports missing inputs.
+`--apply --stage-only` saves validated manifests without starting containers.
+Standby roles always stage with the `recovery` profile and a disabled
+restart policy. Activate a parked role only after fencing the previous
+writer and following its recovery procedure. From the host's Compose
+directory, `dcu --profile recovery komodo-standby` uses the recorded
+local environment sources.
+
+On a Pangolin standby with a native packet fence, set
+`PANGOLIN_FENCE_RUNTIME_DIR` to `/run/onboardrr-pangolin` and use the
+enrolled `PANGOLIN_APP_MAC` and `PANGOLIN_GERBIL_MAC` values. Gerbil and
+Traefik wait for the same host marker before starting. Cache the pinned
+images on the standbys before a failover and keep the private recovery
+files and their checksum manifest on the local SSD.
+
+Keep deployment variables in the OpenBao `hosts/<device>/compose/<role>`
+record. Existing shared, host, platform, and project-specific records
+are also loaded. Values in a project-specific cache take precedence over
+role defaults. For Raft bootstrap with OpenBao unavailable, a private
+`~/.config/docker/openbao/bootstrap/openbao-raft.env` supplies the same
+values locally. Onboardrr checks bind mounts before activation and keeps
+any rendered secrets out of the preview output.
+
+Prepare the persistent state and runtime configuration before activation.
+
+- **OpenBao Raft.** Set `OPENBAO_RAFT_ROOT`, `OPENBAO_RAFT_BIND_IP`,
+  and `OPENBAO_RAFT_TLS_NAME`. The data directory defaults to `data`.
+  After a wired rejoin, set `OPENBAO_RAFT_DATA_DIRECTORY=data-ethernet`
+  in the local bootstrap file. Onboardrr blocks the former directory
+  when the new Raft store exists. Restore the node's `config/raft.hcl`,
+  seal key, and TLS files. The HCL declares the correct node ID and
+  peer addresses. For a new cluster, stage all members first, initialize
+  and unseal the first member, and join the other members using the Raft
+  procedure. The existing member deployment waits for an unsealed node.
+- **Authentik.** Set `AUTH_ORIGIN_ROOT`, `AUTH_ORIGIN_IP`,
+  `AUTHENTIK_ETCD_MEMBERS`, `AUTHENTIK_ETCD_PEER_NAMES`, and the OpenBao
+  ingress name and address in `OPENBAO_HOSTNAME` and
+  `HOMELAB_INGRESS_IP`. Place the application and database role on two
+  hosts and the quorum role on the third. For a new quorum, stage all
+  three and start `authentik-etcd` and `authentik-openbao-agent` on
+  each before waiting for a healthy application deployment. Restore the
+  Patroni configuration and its TLS files. The application role requires
+  a hardware `/dev/watchdog0` that supports disarming. A preview reports
+  its hardware identity, state, ownership, permissions, and any pending
+  handoff. On apply, Onboardrr reserves it for Patroni by disabling
+  systemd's runtime use and installing the persistent udev rule for
+  group 1000 with mode `0660`. It verifies the handoff before Compose
+  starts Patroni. Use `--ask-become-pass` if the host requires a sudo
+  password. Staging and the quorum-only role leave host watchdog settings
+  alone. If a service holds the device and the host needs reconfiguration,
+  prepare a standby first. Patroni checks that the rendered configuration
+  requires the hardware device before starting. The
+  application role uses the upstream PostgreSQL 16.16 and Patroni 4.1.5
+  image. WAL archiving uses the existing scripts, inputs, and output
+  directory with the upstream `age` executable at `AUTHENTIK_WAL_AGE`.
+  Qualify the image against a restored database before adopting an existing
+  PostgreSQL directory.
+- **Authentik logical primary.** Prepare the existing PostgreSQL 16 database,
+  restricted application role, `authentik-writer` project, private TLS trust
+  and password files, and backup inputs first. Configure `AUTHENTIK_PRIMARY_DATABASE`,
+  `AUTHENTIK_PRIMARY_ASSETS` and `AUTHENTIK_SNAPSHOT_IP` in the role's OpenBao
+  record. Compare the rendered volumes and images with the existing project
+  before adoption. Standalone installation is blocked on an enrolled primary.
+- **Komodo.** For the OIDC standby, supply the public Core URL, issuer hostname,
+  internal bridge gateway and subnet, and ingress VIP. Check the bridge using
+  Docker network inspection. Keep the two OIDC inputs under the private
+  bootstrap directory. Restore and verify a recovery generation before setting
+  `KOMODO_STANDBY_GENERATION`. The standby also needs its private
+  bootstrap files, restored keys, and local ingress configuration. The
+  publisher and receivers reuse the reviewed recovery script and the
+  OpenBao-rendered export and receiver settings. Supply the official local
+  `age` and `mongodump` binaries as read-only inputs on the publisher.
+- **Pangolin.** Set `PANGOLIN_WRITER_VOLUME` to the existing PostgreSQL
+  data volume and `PANGOLIN_WRITER_BIND_IP` to the publisher's LAN address.
+  Prepare its TLS and access rules and configure the Pangolin application to
+  use `pangolin-sql:5432`. Set `PANGOLIN_REPLICA_ROOT` to the prepared
+  replica on each standby host. Restore its database, TLS material, and
+  subscription for that node before applying. The subscriber and publisher
+  manifests require initialized data. Keep the application role closed on
+  the replicas until an authorized takeover. The ingress standby expects
+  the existing recovery files and remains disarmed during staging.
+
+Transfer existing project ownership before applying a topology to production.
+Release its Komodo registration while preserving the running services and
+their data. The installer checks both stack names and custom Compose project
+names on the target server. Local inspection also detects an existing
+Compose project owned by a different manifest. Use `--adopt` only after
+reviewing that project and releasing the previous manager. Adoption retains
+a private manifest backup before replacing an existing local file. Onboardrr
+does not remove orphan containers from a shared project. Review any remaining
+legacy services separately before retiring them.
+
+If Komodo is unavailable, the preview reports unknown ownership. Use
+`--stage-only` to save files without starting the topology. For disaster
+recovery, first confirm the previous manager cannot start a second copy, then
+pass `--offline-recovery` on the individual `install-stack --topology` command.
+Automatic installation never selects this option. It cannot bypass a known
+registration, denied access, invalid metadata or local ownership checks.
+Adoption always requires successful verification with Komodo.
 
 For existing projects, `onboardrr compose-update` also uses the managed
 environment file automatically. Secret changes refresh the rendered files.
@@ -971,6 +1527,83 @@ Use `--skip-openbao-agent` for a Linux host that exclusively uses the
 existing Komodo secret integration or does not need either agent.
 This setup currently runs for the Linux profiles.
 
+### Stage PostgreSQL 18 for Authentik and Pangolin
+
+Select the Authentik roles `authentik-logical-primary-pg18`,
+`authentik-logical-replica-pg18`, and `authentik-logical-standby-pg18`, or the
+Pangolin roles `pangolin-primary-pg18` and `pangolin-replica-pg18`. They use
+digest-pinned PostgreSQL 18.7 on Bookworm for Authentik and TimescaleDB
+2.32.3 with PostgreSQL 18.7 for Pangolin. These staging instructions apply
+to new projects. Use `platform-sync` for an enrolled installation.
+
+The Authentik replica allows the local `postgres` operating system user
+to open a physical replication connection over the Unix socket using peer
+authentication. This lets a backup worker verify the cluster identity and
+start a new backup chain after promotion. The rule grants no network access
+or write authority. The backup worker must check the current quorum grant
+and the local database identity before capturing data. A rebuilt cluster
+with a different system identifier requires explicit enrollment.
+
+```bash
+onboardrr install-stack authentik fly --topology authentik-logical-replica-pg18 --public-key ~/.ssh/zero.pub
+onboardrr install-stack pangolin naruto --topology pangolin-replica-pg18 --public-key ~/.ssh/zero.pub
+```
+
+Adding `--apply` saves the `-pg18` manifests in separate Compose projects.
+Each service is parked under the `recovery` profile with restarts disabled.
+The existing service names, network, and listener configuration remain part
+of the manifests, so stop and fence the old installation before enabling a
+PG18 project. Release the old containers' fixed names and listener bindings
+during the supervised cutover while retaining their manifests and storage
+for rollback. Onboardrr rejects `--adopt` for these roles.
+
+On Zero, the PG18 projects keep the exact Docker names used by the local
+PostgreSQL forwarding filter. These are `authentik-authentik-snapshot-1`,
+`zero-pangolin-recovery-postgres-recovery-1`, and
+`zero-pangolin-ha-pangolin-sql-1`. Docker refuses to create a candidate
+container while its name is occupied, even when the previous container
+is stopped. After the former writer is fenced and the old names and ports
+have been released, verify the filter has refreshed to the new endpoints
+before reopening ingress. Keep a single endpoint per SQL alias.
+
+| Role | Required separate storage |
+| --- | --- |
+| Authentik primary | `AUTHENTIK_PRIMARY_PG18_ROOT/database/18/docker` for the restored cluster and `AUTHENTIK_PRIMARY_PG18_ROOT/snapshot-recovery` for encrypted snapshots |
+| Authentik replica and parked application | `AUTHENTIK_LOGICAL_REPLICA_PG18_ROOT/database/18/docker` for the restored cluster, plus `credentials` and `socket` in the same root |
+| Pangolin primary | `PANGOLIN_WRITER_PG18_VOLUME`, a precreated external volume containing the restored `pgdata` subdirectory |
+| Pangolin replica | `PANGOLIN_REPLICA_PG18_ROOT/logical-postgres/pgdata`, with the replica's SQL certificate and key |
+
+Keep `AUTHENTIK_PRIMARY_PG18_SNAPSHOT_DIR` unset while rehearsing. The
+worker uses the separate `snapshot-recovery` directory by default. After
+verifying an encrypted backup and restore, stop the old snapshot worker
+and explicitly set `AUTHENTIK_PRIMARY_PG18_SNAPSHOT_DIR` to the existing
+published directory. On Zero this is
+`$HOME/.config/docker/authentik/snapshot/recovery`. Verify the first new
+generation and its pull from Luffy through the existing restricted reader.
+
+The PG18 Pangolin ingress on Zero uses the existing
+`$HOME/.config/docker/pangolin/startup.cjs` script from a read-only mount.
+Set `PANGOLIN_PG18_STARTUP_FILE` only to select another reviewed copy.
+Bring up the enrolled PostgreSQL writer and SQL relay before starting
+Pangolin. The wrapper checks the database-backed setup endpoint and exits
+on timeout. The parked ingress keeps its disabled restart policy until the
+cutover is complete.
+
+Set the new variables in the corresponding role's OpenBao Compose record.
+The runtime checks `PG_VERSION` for 18 before starting PostgreSQL. Restore
+and verify the target data first. Use the existing relay and fencing inputs
+with the approved PG18 endpoints and verify image availability on each
+target host. The PG18 Authentik snapshot job uses the
+native PostgreSQL 18 client from the same pinned image and installs `age`
+and Python from Debian at startup. Verify repository access and a complete
+encrypted backup and restore before switching Authentik to the new role.
+
+Before enabling ingress or application writers, validate the restored data,
+roles, schema, sequence positions, TLS, logical publications and subscribers,
+and WAL progress. Record the prepared PG16 or PG17 rollback point while
+the older writer is fenced. Writes accepted after promotion require a
+separately verified return procedure that preserves those writes.
+
 ## Docker Hub authentication
 
 During an apply, Linux and QNAP preparation sign the SSH operator in to
@@ -990,20 +1623,15 @@ preparation is selected.
 
 Ansible Core 2.20 uses Python 3.12 or later on the controller. Put
 `ansible-playbook` on the controller's PATH. Confirm the target's registered
-SSH endpoint and trusted host key first. Full preparation also requires the
-OpenBao Goku credentials.
+SSH endpoint and trusted host key first.
 
-Use `onboardrr prepare DEVICE --system-only` to preview the local package,
-Docker, and operator-directory preparation before Goku is configured. Add
-`--apply` to perform that work. Use both mount sources below for full
-preparation, including SMB credentials, persistent mounts, and deployment aliases.
+Use `onboardrr prepare DEVICE` to preview local package, Docker, and operator
+directory preparation. Add `--apply` to perform that work.
 
 ```sh
 python3 -m pip install -r provisioning/requirements.txt
 ansible-galaxy collection install -r provisioning/collections.yml
-python3 -m onboardrr prepare lab-pi \
-  --cifs-source //goku.example.org/compose \
-  --nfs-source goku.example.org:/docker/komodo/data/lab-pi
+python3 -m onboardrr prepare lab-pi
 ```
 
 The command defaults to Ansible check mode. Add `--apply` to apply the role,
@@ -1044,14 +1672,12 @@ Docker CLI, it installs Docker CE, Buildx, and the Compose plugin from Docker's
 signed APT repository for Debian Trixie or Ubuntu Noble. Mint 22.x uses its
 Noble base. An existing Docker installation retains its package source.
 
-Use `prepare DEVICE --system-only` for local preparation. For full preparation
-provide the same Periphery NFS source as the Raspberry Pi. The host's Compose
-workspace is local under `~/.docker/compose`.
+Use `prepare DEVICE` for local preparation. The host's Compose workspace
+is local under `~/.docker/compose`, and Periphery uses local Docker storage.
 Additional shares and kernel settings are opt-in and can be selected per host.
 
 ```sh
 python3 -m onboardrr prepare lab-server \
-  --nfs-source goku.local:/docker/komodo/data/lab-server \
   --dev-source //goku.local/dev \
   --downloads-source //goku.local/downloads \
   --inotify-instances 1024 \
@@ -1117,7 +1743,7 @@ per-project OpenBao environment when one is already rendered in
 options. `compose-update` uses the same Container Station installation.
 
 The guided and automatic NAS installation continue through OpenBao,
-Komodo registration, Goku storage, Periphery, Pangolin site creation,
+Komodo registration, local Periphery storage, Pangolin site creation,
 the Docker proxy, monitoring agents, Newt, private Pangolin routes, and
 final verification. Wi-Fi and Bluetooth are outside the NAS profile.
 OpenBao runs as the `secrets` Compose project through Container Station.
@@ -1135,24 +1761,10 @@ onboardrr prepare lab-nas --public-key ~/.ssh/operator.pub \
   --component openbao-agent --apply --ensure-openbao-agent
 ```
 
-Onboardrr stages the deployment files in `/share/compose/<nas>` on the
-primary storage NAS over SSH. The primary NAS links `~/.docker/compose`
-to its local share and binds its local Periphery directory. A secondary
-NAS keeps its Compose workspace local and mounts its dedicated Periphery export over NFS at
-`/share/docker/komodo/data/<nas>`, as on a Raspberry Pi. Container
-Station also uses that export directly for the agent volume, so an agent
-start before the host mount cannot use an empty local directory.
-Onboardrr stores the mount configuration privately and uses QTS's
-persistent crontab to retry the NFS mount after reboot. It uses QTS's native
-`/usr/bin/crontab` and verifies the recovery job after reloading cron. The secondary setup
-requires QTS sudo.
-QTS reports changes in mount restoration state to the system log with
-the `onboardrr-mounts` tag. Restarts verify the permissions on the
-private configuration before loading it.
-Onboardrr checks final container
-state, the Komodo connection, Goku storage, and the Pangolin site. An
-existing NAS run that already completed QTS and Docker preparation
-resumes at Komodo registration.
+Both NAS profiles use `~/.docker/compose` and a local Container Station
+volume for Periphery. A primary NAS link from the Compose workspace to
+its own local share is supported. Onboardrr checks the local volume, the
+Komodo connection, and the Pangolin site during final verification.
 
 ### Choose the primary storage NAS
 
@@ -1221,7 +1833,8 @@ With Komodo configured, the switch first updates the IPv4 in the server's
 Periphery URL, preserving its scheme, port, and other server settings.
 Hostname-based URLs and outbound agents keep their existing settings.
 The switch also refreshes deployed Komodo stacks
-that reference the host-specific IP variable, such as `NARUTO_IP`. It
+that reference the host-specific IP variable, such as `NARUTO_IP`.
+References in YAML comments do not trigger deployment. Onboardrr
 waits for Komodo to load the verified address. Stopped stacks remain stopped,
 and a retry resumes incomplete deployments without replaying completed ones
 for that address. For OpenBao-rendered Core secrets, `komodo_core_device`
@@ -1235,13 +1848,10 @@ Onboardrr uses the active Wi-Fi IPv4 address when available and otherwise
 verifies the wired IPv4 endpoint. Preview shows the selected address, any
 Periphery URL change, and the dependent Komodo stacks. Apply writes the
 address to OpenBao, updates the Periphery URL when needed, and resumes the
-targeted redeployments. The action repairs existing Periphery NFS mounts and
-updates their NFS client authorization before saving the new address. It uses
-the actual source IPv4 for the NAS route, which can differ from the host's
-published IPv4 when both network interfaces are connected, and remembers it
-in the `nas_client_ipv4` field of the same OpenBao record. It also starts
-an existing NFS-backed Periphery container if it is stopped. Repairing fstab
-or mounting shares requires passwordless sudo on the device.
+targeted redeployments. Hosts with a local Periphery volume skip NAS mount
+repair during this action. For older NFS deployments, check that only
+one `fstab` entry targets the Periphery directory. Duplicate entries stop
+the repair even if only one points to the primary NAS.
 Onboardrr retries Komodo reads during temporary HTTPS failures, including when
 Core reloads. Each deployment request is submitted once per attempt.
 
@@ -1267,6 +1877,20 @@ SSH. Apply updates the agent's JSON configuration under its bind-mounted
 `/config` and restarts only the agent, and only when the file changes. The
 agent registers the sources on its next report.
 
+On Zero, the Portabase 1.36.3 dashboard uses `/data/private` for its
+server keys. Keep the host directory `~/.config/docker/portabase/private`
+mounted there across container replacements. Check the effective
+`PRIVATE_PATH`, permissions and key continuity before deploying a new
+version. A newly generated key can leave the HTTP health check green
+while the server rejects every signed agent request. Keep the edge key
+and master key out of logs and compare them only in memory on the host.
+
+After replacement, verify that the agent and active sources have reported
+since startup. Check actual successful jobs for each scheduled source.
+Before requesting a missed backup, check the destination, retention policy,
+existing jobs and restores. Preserve the initial check separately from
+the catch-up report.
+
 ```sh
 onboardrr portabase-sync zero --public-key ~/.ssh/zero.pub
 onboardrr portabase-sync zero --public-key ~/.ssh/zero.pub --apply
@@ -1280,20 +1904,37 @@ deployment environment. Use `onboardrr.portabase.database` and
 `onboardrr.portabase.skip: "true"` to exclude the container. Onboardrr
 preserves manual entries, dashboard-managed sources already recorded by
 Onboardrr, and stopped database containers. It tracks its own source IDs
-in a separate private file next to the agent configuration.
+in a separate private file next to the agent configuration. If an entry
+with a managed ID now points to a different host, engine, or database,
+sync stops for review before changing the file or scheduling cleanup.
+Renaming a container within the same Compose project and service preserves
+its ID. After a failed restart, Onboardrr checks both files for concurrent
+edits before restoring the previous configuration and inventory.
 
 When an Onboardrr-managed Docker service disappears, Apply removes its
 source from the agent file. The dashboard retains its historical record.
 **Delete backups for removed sources** is off by default. Select it or pass
 `--purge-backups` to delete archives via the Portabase API for retired managed
-sources. Cleanup skips sources with backups queued or running.
+sources. Cleanup requires every backup for that source to have a terminal
+status (`success` or `failed`). A queued or running job, a missing status, or
+an unknown status preserves all archives for the source.
 
-For automatic project assignment and optional backup cleanup, enable the Portabase API and
-store `api_token` in `services/portabase/onboardrr` in OpenBao, or pass
-`PORTABASE_API_KEY` to the Onboardrr process through its environment.
-The controller also accepts `portabase_api_token_file` for a private file
-containing the token. The dashboard URL comes from the agent's Edge Key
-unless `portabase_url` is set.
+For project assignment and optional backup cleanup, enable the Portabase API.
+Store the trusted dashboard origin in `url` alongside `api_token` in the
+OpenBao record `services/portabase/onboardrr`. If this record already contains
+the token, add `url` before the next sync. You can also set `portabase_url`
+in `~/.config/onboardrr/config.toml` or `ONBOARDRR_PORTABASE_URL` in the
+controller environment. For a token outside OpenBao, use the private file
+specified by `portabase_api_token_file` or the `PORTABASE_API_KEY` environment
+variable. A trusted origin is required whenever the controller uses an API key.
+
+Use an HTTPS origin such as `https://portabase.example.com` without credentials,
+an API path, a query, or a fragment. Before any Portabase API request, including
+preview, Onboardrr compares the host and port with the agent's Edge Key.
+An omitted port means 443. A mismatch stops the sync before the controller
+sends the key. If the check fails, verify the expected dashboard independently
+and correct the controller setting or the agent's Edge Key.
+
 Onboardrr keeps existing assignments. For unassigned local Docker sources it
 matches the Compose project name first, then uses the existing project of the
 same application or matches the `docker.stack` label. Ambiguous and unmatched
@@ -1314,3 +1955,105 @@ available to the organization. Existing project policies are preserved.
 
 See [Portabase agent configuration](https://portabase.io/docs/agent/configuration)
 and the [Portabase REST API](https://portabase.io/docs/dashboard/api/introduction).
+
+## Zerobyte critical files
+
+Successful topology installations refresh the host's Zerobyte registration
+when configured. Staging a separate PG18 project skips registration.
+Use **Maintenance → Restore critical files in isolation** to
+[verify a recovery archive](zerobyte-restore.md). Inspect warnings and the
+[recovery checklist for replicated projects](zerobyte-coverage.md) for
+items that need their own backup or recovery process.
+
+After applying the local baseline, Onboardrr looks for the `services/zerobyte/onboardrr`
+OpenBao record and registers critical local files in Zerobyte. Inspect the result under
+`zerobyte` in the deployment output. The baseline can finish when backup registration
+requires attention. Use **Maintenance → Sync critical files with Zerobyte** or run
+`onboardrr zerobyte-sync DEVICE --public-key ~/.ssh/zero.pub` to preview and add
+`--apply` to register an existing host.
+
+Set `url` to the HTTPS origin and store the API credential in `api_key`. The controller
+needs read access to this record. Choose a repository by name or ID in `repository`
+when more than one S3 repository exists. For the host running Zerobyte, set
+`local_host` to its inventory name and `local_mount` to the path where the operator's
+`~/.config/docker` is mounted inside Zerobyte. For another host, Onboardrr can reuse
+a matching whole-directory SFTP schedule. Otherwise the controller connects to
+`local_host` using the selected operator key and provisions an archive pull there.
+Each pull uses a dedicated Ed25519 key stored on the Zerobyte host, SSH host-key
+pinning, and a forced command that reads only the archive. The collector refreshes
+the local copy every 15 minutes and preserves the last valid archive if the device
+is unavailable. The device must have a reachable LAN IPv4 address.
+
+To use a separate SFTP source instead, add the inventory name to the `sftp_hosts`
+object with the restricted SFTP `username`, `privateKey`, and verified
+`knownHosts`. Optional `host`, `port`, and `path` fields override the inventory
+IPv4, port 22, and the operator's export path. Use an account that can read only
+this source.
+
+The private `~/.config/docker/zerobyte-sources/DEVICE/critical.tar` archive contains
+local Periphery data, mounted Periphery and Komodo keys, and the installed OpenBao
+server configuration when present. The isolated exporter reads only the selected
+mounts and replaces the archive hourly. When no compatible schedule exists,
+Onboardrr creates `critical-DEVICE`. It runs daily at 03:45 in Zerobyte's scheduler
+time zone unless `cron` is set, retaining 14 daily, four weekly, and six monthly
+snapshots.
+
+### Upgrade and verify existing collectors
+
+Onboardrr checks whether an existing schedule covers `critical.tar`
+before reactivating it. Remove conflicting exclusions in Zerobyte before
+retrying. If a new schedule receives a partial creation response,
+Onboardrr reads back the schedule to verify it without creating a duplicate.
+
+Run the following commands for each registered device, replacing `DEVICE` and
+the public key path. Preview reports an older archive without a timestamp as
+`unverified`. Apply updates the exporter and any managed SSH collector, generates
+a timestamped archive, and reuses the compatible schedule. A repository or
+volume reporting an error blocks registration and reactivation. Resolve that
+error in Zerobyte and repeat the sync.
+
+```sh
+onboardrr zerobyte-sync DEVICE --public-key ~/.ssh/zero.pub
+onboardrr zerobyte-sync DEVICE --public-key ~/.ssh/zero.pub --apply
+```
+
+The exporter writes its generation time to `.onboardrr/exported-at` inside
+`critical.tar`. Keep both hosts' clocks synchronized. The SSH collector keeps
+the last good copy if a transfer fails, the timestamp is missing or invalid,
+or the export is more than two hours old or five minutes ahead of the collector.
+
+| Result field | What to check |
+| --- | --- |
+| `source_archive_status` | Expect `fresh` after applying. Preview can also report `missing`, `unverified`, `stale`, or `future`. |
+| `source_exported_at` | Unix time in seconds when the source generated the archive. |
+| `collected_at` | Unix time in seconds of the most recent managed SSH copy. A recent transfer can contain an older export. |
+| `schedule_last_backup_status` | Last result reported by Zerobyte for an existing schedule. A shared schedule covers multiple sources. |
+| `snapshot_archive` | Maintenance checks the latest snapshot for this schedule and the exact nonempty `critical.tar` path. `listed` confirms the file listing. The snapshot time is in Unix seconds. |
+| `snapshot_restore` | Maintenance reports the last completed restore on the first page of history matching that repository and snapshot. `not-in-recent-history` leaves earlier attempts unknown. A restore may cover only part of a snapshot. |
+| `warnings` | Review previous backup failures and archive issues even when the baseline succeeds. |
+
+These maintenance checks are read-only and never start a restore. Restricted
+metadata access leaves the check unverified and does not change the schedule.
+
+`scheduled` confirms registration. To verify recovery, locate a successful
+snapshot containing this device's `critical.tar`, restore it to a private staging
+directory, and inspect its contents and timestamp. Preserve original ownership
+and permissions when restoring each directory. Portabase handles database
+backups separately.
+
+### Disconnect a device
+
+In **Auto → Uninstall**, **Disconnect from Zerobyte** removes the device's
+Onboardrr collectors and revokes the archive-only SSH key. The last local copies
+move to `~/.config/onboardrr/zerobyte-retired/DEVICE/`, and any dedicated schedule
+is disabled so its history remains accessible. Selecting **Delete Zerobyte archives**
+also removes staged and retained copies on the device and its backup host, plus
+snapshots verified to belong exclusively to its dedicated schedule.
+Additional tags on a snapshot block the purge. Review its ownership
+in Zerobyte. Copies in whole-directory snapshots such as `docker-zero` expire under the
+shared schedule's retention policy. The other files in those snapshots remain
+available.
+
+Use `onboardrr zerobyte-retire DEVICE --public-key ~/.ssh/zero.pub` to preview a
+single retirement. Add `--purge-archives` to preview archive removal, then include
+`--apply` to execute the selected operation.

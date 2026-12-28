@@ -5,7 +5,7 @@ import re
 import yaml
 
 from .http_json import JsonService
-
+from .validation import require_type
 
 TAG = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", re.ASCII)
 REPOSITORY = re.compile(r"[a-z0-9]+(?:[._-]+[a-z0-9]+)*")
@@ -91,9 +91,11 @@ def tag_filter(value, tag, parts):
         return None
     prefix, (major, minor, patch), suffix, _ = parts
     prerelease = PRERELEASE.fullmatch(suffix)
-    variables = dict(major=major, minor=minor, patch=patch, version=f"{major}.{minor}.{patch}",
-                     prefix=prefix, flavor="" if prerelease else suffix,
-                     prerelease=suffix if prerelease else "", raw=tag, original=tag)
+    variables = {
+        "major": major, "minor": minor, "patch": patch, "version": f"{major}.{minor}.{patch}",
+        "prefix": prefix, "flavor": "" if prerelease else suffix,
+        "prerelease": suffix if prerelease else "", "raw": tag, "original": tag,
+    }
 
     def substitute(match):
         if match[1] not in variables:
@@ -191,9 +193,7 @@ def resolve_images(compose, host_architecture, cache):
             labels.get("wud.tag." + key) for key in ("include", "exclude", "transform")
         ):
             continue
-        image = service.get("image", "")
-        if not isinstance(image, str):
-            raise ValueError("Use a string image reference for WUD tag selection.")
+        image = require_type(service.get("image", ""), str, "Use a string image reference for WUD tag selection.")
         repository, separator, current = image.rpartition(":")
         if "@" in image or "$" in image or "[[" in image or not separator or not TAG.fullmatch(current):
             continue

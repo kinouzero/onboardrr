@@ -5,7 +5,6 @@ import sys
 
 from textual.theme import Theme
 
-
 GRAPHITE = Theme(
     name="graphite",
     primary="#edb85d",
@@ -60,7 +59,7 @@ def system_theme() -> str | None:
     try:
         result = subprocess.run(
             ["/usr/bin/defaults", "read", "-g", "AppleInterfaceStyle"],
-            capture_output=True, text=True, timeout=1,
+            check=False, capture_output=True, text=True, timeout=1,
         )
     except (OSError, subprocess.TimeoutExpired):
         return None

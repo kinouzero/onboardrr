@@ -5,9 +5,7 @@ import os
 import re
 import shlex
 import subprocess
-import tarfile
 from hashlib import sha256
-from io import BytesIO
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -19,35 +17,15 @@ from .runs import Ownership, Resource, ResourceKind
 from .runtime import system_environment
 from .storage import device_lock
 
-
 COMPOSE = "docker-compose.komodo.yml"
 COMPOSE_ROOT = "/share/compose"
 TEMPLATE = "template.env"
 HOSTNAME_SETTING = re.compile(r"^(?:DOCKER_)?HOSTNAME=[^\n]*$", re.MULTILINE)
-SECRET_ASSIGNMENT = re.compile(r"^\s*(?:export\s+)?(?:KOMODO_PASSKEY|PERIPHERY_PRIVATE_KEY)=", re.MULTILINE)
+SECRET_ASSIGNMENT = re.compile(r"^[ \t]*(?:export[ \t]+)?(?:KOMODO_PASSKEY|PERIPHERY_PRIVATE_KEY)[ \t]*=", re.MULTILINE)
 REFERENCE_NFS_DEVICE = ":/docker/komodo/data/${HOSTNAME}"
 PERIPHERY_ROOT = "${KOMODO_PERIPHERY_ROOT_DIRECTORY}"
 LEGACY_AGENT_ENV = "/home/${USER}/.config/docker/compose-openbao/cache/periphery.env"
 AGENT_ENV = "${HOME}/.config/docker/openbao/compose/cache/periphery.env"
-REFERENCE_ENV = """# Docker
-HOSTNAME='naruto'
-DOCKER_API_PORT=2380
-
-# Hosts
-{{__HOSTS}}
-
-# Misc
-DOMAIN={{__DOMAIN}}
-
-# URLs
-URL_KOMODO=https://komodo.${DOMAIN}
-
-# Komodo
-KOMODO_PERIPHERY_ROOT_DIRECTORY=/share/docker/komodo/data/${HOSTNAME}
-KOMODO_PORT=9120
-KOMODO_AGENT_PORT=8120
-{{_KOMODO_SECRETS}}
-"""
 
 
 class GokuPeripheryError(ValueError):
@@ -62,16 +40,16 @@ def goku_periphery(host, name, action, payload=None):
         result = subprocess.run(
             ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "ConnectTimeout=7",
              *ssh_destination(host), shlex.join(["/bin/sh", "-c", source, "--", action, name])],
-            input=payload or b"", capture_output=True, timeout=35, env=system_environment(),
+            input=payload or b"", capture_output=True, timeout=35, env=system_environment(), check=False,
         )
     except (OSError, subprocess.SubprocessError):
         raise GokuPeripheryError("Could not access Goku over SSH to check the Periphery files.") from None
     if result.returncode:
         if action in {"verify", "verify-local"} and result.returncode == 12:
             raise GokuPeripheryError(f"Stage both Periphery files under {COMPOSE_ROOT}/{name} on Goku.")
-        if action == "verify-local" and result.returncode == 11:
+        if action in {"verify-local", "verify-local-data"} and result.returncode == 11:
             raise GokuPeripheryError(f"Create /share/docker/komodo/data/{name} on the primary storage NAS.")
-        if action == "verify" and result.returncode == 11:
+        if action in {"verify", "verify-data"} and result.returncode == 11:
             raise GokuPeripheryError(
                 f"Create /share/docker/komodo/data/{name} on Goku and configure the device's NFS export."
             )
@@ -79,18 +57,8 @@ def goku_periphery(host, name, action, payload=None):
     return result.stdout
 
 
-def read_goku_files(host, name, action):
-    contents = goku_periphery(host, name, action)
-    try:
-        with tarfile.open(fileobj=BytesIO(contents), mode="r:") as archive:
-            members = archive.getmembers()
-            if len(members) != 2 or {item.name for item in members} != {COMPOSE, TEMPLATE}:
-                raise ValueError
-            if not all(item.isfile() and 0 < item.size <= 1048576 for item in members):
-                raise ValueError
-            return {item.name: archive.extractfile(item).read().decode() for item in members}
-    except (OSError, tarfile.TarError, ValueError):
-        raise ValueError("Goku returned invalid Periphery files.") from None
+def verify_goku_data(host, name, *, local=False):
+    goku_periphery(host, name, "verify-local-data" if local else "verify-data")
 
 
 def stage_goku_files(device, address, host, runs, *, nfs_export=None):
@@ -100,35 +68,17 @@ def stage_goku_files(device, address, host, runs, *, nfs_export=None):
     nas = device.get("profile") == NAS_PROFILE
     local = nas and name == (host.name if isinstance(host, StorageEndpoint) else "goku")
     with device_lock(runs.database, device):
-        history = runs.list(name)
-        if not history or history[0]["next_step"] != "goku-files":
-            raise ValueError("Run Komodo registration before staging the device's Goku files.")
-        compose = goku_periphery(host, name, "reference").decode()
-        files = render_reference(name, address, compose, REFERENCE_ENV, nfs_export=nfs_export, nas=local)
-        payload = BytesIO()
-        with tarfile.open(fileobj=payload, mode="w") as archive:
-            for filename, contents in files.items():
-                data = contents.encode()
-                item = tarfile.TarInfo(filename)
-                item.size = len(data)
-                item.mode = 0o600
-                archive.addfile(item, BytesIO(data))
-        created = set(goku_periphery(host, name, "stage", payload.getvalue()).decode().splitlines())
-        if not created.issubset(files):
-            raise ValueError("Goku did not confirm the expected staged Periphery files.")
-        for filename in sorted(created):
-            runs.record_resource(history[0]["id"], "goku-files", Resource(
-                ResourceKind.GOKU_FILE, f"{COMPOSE_ROOT}/{name}/{filename}", Ownership.CREATED,
-                content_sha256=sha256(files[filename].encode()).hexdigest(),
-            ))
-        result = {"device": name, "files": [f"{COMPOSE_ROOT}/{name}/{filename}" for filename in files]}
+        latest = runs.latest(name)
+        if not latest or latest["next_step"] != "goku-files":
+            raise ValueError("Run Komodo registration before preparing the device's Goku storage.")
+        result = {"device": name, "files": []}
         if local or nfs_export == f"/onboardrr-{name}":
             status = ensure_goku_export(host, name, address, **({"local": True} if local else {}))
             data = f"{DATA_ROOT}/{name}"
-            recorded = runs.show(history[0]["id"])["resources"]
+            recorded = runs.show(latest["id"])["resources"]
             if not any(item["kind"] == ResourceKind.GOKU_DIRECTORY and item["reference"] == data for item in recorded):
                 ownership = Ownership.CREATED if status == "created-directory" else Ownership.REUSED
-                runs.record_resource(history[0]["id"], "goku-files", Resource(
+                runs.record_resource(latest["id"], "goku-files", Resource(
                     ResourceKind.GOKU_DIRECTORY, data, ownership,
                 ))
             if not local:
@@ -239,10 +189,10 @@ def stage_files(device, address, reference_directory, compose_root, runs, *, nfs
     if not root.is_dir():
         raise ValueError("Provide the mounted Goku Compose share root.")
     with device_lock(runs.database, device):
-        history = runs.list(name)
-        if not history or history[0]["next_step"] != "goku-files":
+        latest = runs.latest(name)
+        if not latest or latest["next_step"] != "goku-files":
             raise ValueError("Run Komodo registration before staging the device's Goku files.")
-        run_id = history[0]["id"]
+        run_id = latest["id"]
 
         def record_created(filename, digest):
             runs.record_resource(run_id, "goku-files", Resource(

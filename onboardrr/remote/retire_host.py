@@ -37,8 +37,13 @@ def fstab_plan(contents, mounts):
 
 
 def run(*args, absent=False):
-    result = subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15)
-    if absent and result.returncode == 1 and not result.stderr:
+    environment = None
+    if args[0] == "docker":
+        # Inspect and retire the engine on this host regardless of the operator's active context.
+        environment = {key: os.environ[key] for key in ("PATH", "HOME", "XDG_RUNTIME_DIR") if key in os.environ}
+        environment["DOCKER_HOST"] = "unix:///var/run/docker.sock"
+    result = subprocess.run(args, capture_output=True, timeout=15, check=False, env=environment)
+    if absent and result.returncode == 1 and not result.stderr and not result.stdout.strip():
         return None
     if result.returncode != 0:
         raise ValueError(f"{args[0]} failed during host detachment.")
@@ -61,37 +66,50 @@ def matches_outbound(container, files, outbound_file, device):
     legacy = Path(outbound_file)
     workspace = legacy.parents[3] / ".docker/compose" / device / "periphery/compose.yaml"
     canonical = legacy.parents[3] / ".docker/compose/compose.komodo.yml"
-    if files[0] not in {str(legacy), str(workspace), str(canonical)}:
+    if files[0] not in {str(legacy), str(workspace), str(canonical), str(canonical.with_name("compose.baseline.yml"))}:
         return False
     environment = set(container["Config"].get("Env") or [])
     data = f"/share/docker/komodo/data/{device}"
     keys = str(Path(outbound_file).parent / "keys")
     bindings = {(mount.get("Source"), mount.get("Destination")) for mount in container["Mounts"]
                 if mount.get("Type") == "bind"}
+    local_mount = any(
+        mount.get("Type") == "volume" and mount.get("Name") == f"{device}_periphery_data"
+        and mount.get("Destination") == data for mount in container["Mounts"]
+    )
     return (
         {f"PERIPHERY_CONNECT_AS={device}", "PERIPHERY_SERVER_ENABLED=false",
          "PERIPHERY_PRIVATE_KEY=file:/config/keys/periphery.key"} <= environment
-        and {(data, data), (keys, "/config/keys")} <= bindings
+        and (keys, "/config/keys") in bindings
+        and (local_mount or (data, data) in bindings)
         and not container["HostConfig"].get("PortBindings")
     )
 
 
 def inspect_containers(mounts, compose_file, stop_periphery, *, outbound_file=None, device=None,
                        owns_outbound=False):
-    ids = run("docker", "ps", "-aq").decode().split()
-    containers = json.loads(run("docker", "inspect", *ids)) if ids else []
+    ids = run("docker", "ps", "-aq", "--no-trunc").decode().split()
+    containers = json.loads(run("docker", "inspect", "--type", "container", "--", *ids)) if ids else []
+    if (not isinstance(containers, list) or len(containers) != len(ids) or len(set(ids)) != len(ids)
+            or any(not isinstance(row, dict) or not isinstance(row.get("Id"), str) for row in containers)
+            or {row["Id"] for row in containers} != set(ids)):
+        raise ValueError("The Docker container inventory changed or is incomplete. Retry host detachment.")
     agent = None
     attached = False
     for container in containers:
         labels = container["Config"].get("Labels") or {}
         files = labels.get("com.docker.compose.project.config_files", "").split(",")
         agent_labels = (
-            labels.get("com.docker.compose.project") == "komodo"
+            labels.get("com.docker.compose.project") in {"komodo", "baseline"}
             and labels.get("com.docker.compose.service") == "komodo-agent"
         )
-        inbound = agent_labels and compose_file and compose_file in files
+        inbound = agent_labels and compose_file and files == [compose_file]
         outbound = agent_labels and matches_outbound(container, files, outbound_file, device)
         periphery = inbound or outbound
+        if stop_periphery and not periphery and (
+            container.get("Name") == "/komodo-agent" or labels.get("com.docker.compose.service") == "komodo-agent"
+        ):
+            raise ValueError("The installed Periphery service does not match the recorded deployment.")
         can_stop = bool(inbound or (outbound and owns_outbound))
         if periphery:
             if agent:
@@ -241,13 +259,25 @@ def retire_smb_file(path, device_id, fstab, managed_targets, *, apply):
         return {"status": "in-use"}
     if not apply:
         return {"status": "eligible"}
-    for expected_path, identity in ((path, credential_identity), (marker, marker_identity)):
-        if identity is None:
-            continue
-        observed = expected_path.lstat()
-        if (observed.st_dev, observed.st_ino, observed.st_ctime_ns) != identity:
+
+    def verify_identity(target, expected):
+        try:
+            observed = target.lstat()
+            identity = (observed.st_dev, observed.st_ino, observed.st_ctime_ns)
+        except FileNotFoundError:
+            identity = None
+        if identity != expected:
             raise ValueError("The SMB credential file or its ownership marker changed during retirement.")
-        expected_path.unlink()
+
+    # Verify both files before deleting either. A retry can finish an orphan marker.
+    verify_identity(marker, marker_identity)
+    verify_identity(path, credential_identity)
+    if fstab_uses_smb_credentials(fstab.read_bytes(), path):
+        return {"status": "in-use"}
+    if credential_identity is not None:
+        path.unlink()
+        verify_identity(marker, marker_identity)
+    marker.unlink()
     return {"status": "removed" if credential is not None else "absent"}
 
 
@@ -262,10 +292,10 @@ def network_status(network, stopping_agent=None):
     identifier = found[0]
     details, = json.loads(run("docker", "network", "inspect", identifier))
     if (details.get("Name") != name or details.get("Id") != identifier or details.get("Driver") != "bridge"
-            or details.get("Scope") != "local"
+            or details.get("Scope") != "local" or not isinstance(details.get("Containers"), dict)
             or (details.get("Labels") or {}).get("onboardrr.device-id") != network["device_id"]):
         return "identity-mismatch", None
-    attached = set(details.get("Containers") or {})
+    attached = set(details["Containers"])
     if attached - {stopping_agent}:
         return "in-use", identifier
     return "eligible", identifier
@@ -281,10 +311,14 @@ def detach(path, request):
     outbound_file = request.get("outbound_file")
     if not outbound_file and (operator := request.get("outbound_operator")):
         outbound_file = str(Path(pwd.getpwnam(operator).pw_dir) / ".config/onboardrr/periphery/compose.yaml")
-    agent, attached = inspect_containers(
-        mounts, request.get("compose_file"), request["stop_periphery"], outbound_file=outbound_file,
-        device=request.get("device"), owns_outbound=request.get("owns_outbound", False),
-    )
+
+    def inspect():
+        return inspect_containers(
+            mounts, request.get("compose_file"), request["stop_periphery"], outbound_file=outbound_file,
+            device=request.get("device"), owns_outbound=request.get("owns_outbound", False),
+        )
+
+    agent, attached = inspect()
     blockers = []
     if agent and (agent["running"] or agent["auto_restart"]) and not request["stop_periphery"]:
         blockers.append("periphery-running")
@@ -294,6 +328,8 @@ def detach(path, request):
         blockers.append("container-uses-mount")
     report = {"active_mounts": active, "fstab_change": before != after, "blockers": blockers,
               "periphery_running": bool(agent and agent["running"])}
+    if request["stop_periphery"] and not agent:
+        report["periphery_status"] = "absent"
     network = request.get("network")
     if network:
         stopping_agent = agent["id"] if agent and agent["can_stop"] and request["stop_periphery"] else None
@@ -307,9 +343,24 @@ def detach(path, request):
                 run("docker", "update", "--restart=no", "--", agent["id"])
             if agent["running"]:
                 run("docker", "stop", "--", agent["id"])
-        for target in active:
+            current, attached = inspect()
+            report["periphery_running"] = bool(current and current["running"])
+            if current and (current["id"] != agent["id"] or not current["can_stop"]
+                            or current["running"] or current["auto_restart"]):
+                blockers.append("periphery-stop-unconfirmed")
+            if attached:
+                blockers.append("container-uses-mount")
+            if blockers:
+                return report
+            report["periphery_status"] = "stopped" if current else "absent"
+        # Stopping the agent or detaching another share can change the mount table.
+        for target, expected in mounts.items():
+            if not inspect_mount(target, expected):
+                continue
+            if target not in active:
+                raise ValueError("A recorded mount became active during retirement. Retry host detachment.")
             run("umount", "--", target)
-            if inspect_mount(target, mounts[target]):
+            if inspect_mount(target, expected):
                 raise ValueError("A recorded mount is still active.")
         report["fstab_backup"] = backup_and_replace(path, before, after, label="fstab")
         if mounts and Path("/run/systemd/system").is_dir():
@@ -324,6 +375,7 @@ def detach(path, request):
             report["network"] = status
             if status not in {"removed", "absent"}:
                 blockers.append(f"docker-network-{status}")
+                return report
         report["status"] = "detached"
     return report
 

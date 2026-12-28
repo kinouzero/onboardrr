@@ -40,6 +40,11 @@ path "auth/onboardrr-compose/role/+/secret-id" {
   }
 }
 
+# Validate the stored SecretID against this host before explicit retirement.
+path "auth/onboardrr-compose/role/+/secret-id/lookup" {
+  capabilities = ["update"]
+}
+
 path "auth/onboardrr-compose/role/+/secret-id-accessor/destroy" {
   capabilities = ["update"]
 }

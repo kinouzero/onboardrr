@@ -1,4 +1,3 @@
-import asyncio
 import json
 import os
 import subprocess
@@ -9,18 +8,52 @@ from pathlib import Path
 from unittest.mock import patch
 
 from rich.style import Style
-from textual.widgets import Button, DataTable, Input, Log, OptionList, ProgressBar, Select, SelectionList, Static
+from textual.widgets import (
+    Button,
+    DataTable,
+    Input,
+    Log,
+    OptionList,
+    ProgressBar,
+    Select,
+    SelectionList,
+    Static,
+)
 
 from onboardrr.inventory import NAS_PROFILE, PROFILE, SERVER_PROFILE, Inventory
 from onboardrr.primary_storage import write_selection
 from onboardrr.runs import RunStore
 from onboardrr.storage import connect
-from onboardrr.tui import ConfirmScreen, ExecutionPrompt, OnboardrrApp, clean_output, command_args
+from onboardrr.tui import (
+    DISPLAY_LINE_LIMIT,
+    OUTPUT_LIMIT,
+    SECTIONS,
+    ConfirmScreen,
+    Execution,
+    ExecutionPrompt,
+    OnboardrrApp,
+    clean_output,
+    command_args,
+)
+from onboardrr.tui_results import summarize
 from onboardrr.tui_theme import system_theme
 
 
 class TerminalCommandTest(unittest.TestCase):
-    device = {"name": "lab", "profile": PROFILE}
+    def setUp(self):
+        self.device = {"name": "lab", "profile": PROFILE}
+
+    def test_managed_agent_retirement_is_a_separate_ssh_action(self):
+        for apply in (False, True):
+            args = command_args("retire-agent-credentials", self.device, "", public_key="lab.pub", apply=apply)
+            self.assertEqual(args, ["retire-agent-credentials", "lab", "--public-key", "lab.pub"]
+                             + (["--apply"] if apply else []))
+
+    def test_terminal_prioritizes_blockers_and_distinguishes_skipped_work(self):
+        self.assertEqual(summarize(1, {"status": "blocked", "blockers": ["Fix SSH."], "warnings": ["Backup."]}, {}),
+                         ("Action required · 1 blocker", "Fix SSH."))
+        self.assertEqual(summarize(0, {"status": "skipped", "reason": "Already complete."}, {}),
+                         ("Skipped · No steps run", "Already complete."))
 
     def test_reads_the_macos_appearance_and_handles_unavailable_settings(self):
         with patch("onboardrr.tui_theme.sys.platform", "darwin"), patch("onboardrr.tui_theme.subprocess.run") as read:
@@ -39,13 +72,15 @@ class TerminalCommandTest(unittest.TestCase):
             self.assertIsNone(system_theme())
             read.assert_not_called()
 
-    def test_nas_goku_action_selects_staging_and_storage_preparation(self):
-        self.assertEqual(
-            command_args("goku", {"name": "luffy", "profile": NAS_PROFILE}, "", apply=True,
-                         public_key="/fixture.pub"),
-            ["auto-install", "luffy", "--select", "goku-files", "--select", "goku-mounts",
-             "--public-key", "/fixture.pub", "--apply"],
-        )
+    def test_guide_checks_local_storage_on_every_profile(self):
+        self.assertNotIn("goku", SECTIONS["guide"][1])
+        self.assertIn("verify-mounts", SECTIONS["guide"][1])
+        for profile in (PROFILE, SERVER_PROFILE, NAS_PROFILE):
+            with self.subTest(profile=profile):
+                args = command_args("verify-mounts", {**self.device, "profile": profile}, "", apply=True,
+                                    public_key="/fixture.pub")
+                self.assertEqual(args, ["reconcile", "lab", "--through", "linux",
+                                        "--public-key", "/fixture.pub", "--apply"])
 
     def test_komodo_retirement_actions_keep_passkey_deletion_explicit(self):
         base = ["komodo", "unregister", "lab"]
@@ -106,6 +141,24 @@ class TerminalCommandTest(unittest.TestCase):
 
 
 class TerminalAppTest(unittest.IsolatedAsyncioTestCase):
+    async def test_unbroken_reports_are_wrapped_only_on_screen_including_when_reopened(self):
+        with tempfile.TemporaryDirectory() as directory:
+            app = OnboardrrApp(Path(directory) / "inventory.sqlite3")
+            async with app.run_test(size=(100, 30)):
+                log = app.query_one("#output", Log)
+                job = Execution(1, "list", 0)
+                app.show_execution(job)
+                chunks = ["aaa\n", "x" * (DISPLAY_LINE_LIMIT - 1), "x", "yz\n", "ready"]
+                for chunk in chunks:
+                    app.append_output(job, chunk)
+                self.assertEqual(job.output, "".join(chunks))
+                self.assertEqual(log.lines, ["aaa", "x" * DISPLAY_LINE_LIMIT, "yz", "ready"])
+                app.append_output(job, "b" * (OUTPUT_LIMIT + 1))
+                self.assertLessEqual(max(map(len, log.lines)), DISPLAY_LINE_LIMIT)
+                app.show_execution(job)
+                self.assertLessEqual(max(map(len, log.lines)), DISPLAY_LINE_LIMIT)
+                self.assertEqual("".join(log.lines), "b" * OUTPUT_LIMIT)
+
     async def test_router_dns_maintenance_previews_and_confirms_without_an_inventory_host(self):
         with tempfile.TemporaryDirectory() as directory:
             app = OnboardrrApp(Path(directory) / "inventory.sqlite3")
@@ -258,7 +311,7 @@ with terminal_events():
     assert request_input("ssh-password") == "fixture-secret"
     emit("step", label="Prepare fixture", done=True)
     emit("overall", completed=3, total=3)
-    print(json.dumps({"status": "applied"}))
+    print(json.dumps({"status": "applied", "warnings": ["Check the backup repository."]}))
 """
         with tempfile.TemporaryDirectory() as directory:
             app = OnboardrrApp(Path(directory) / "inventory.sqlite3")
@@ -293,6 +346,8 @@ with terminal_events():
                 self.assertEqual((step.progress, step.total), (1, 1))
                 self.assertNotIn("fixture-secret", app.executions[0].output)
                 self.assertIn("Changes applied", app.executions[0].status)
+                self.assertIn("1 warning", app.executions[0].status)
+                self.assertEqual(app.executions[0].detail, "Check the backup repository.")
 
     async def test_button_focus_uses_a_fill_without_underlining_the_label(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -301,6 +356,7 @@ with terminal_events():
             app = OnboardrrApp(database)
             async with app.run_test(size=(108, 31)) as pilot:
                 for theme in ("graphite", "ivory"):
+                    app.theme_override = theme
                     app.theme = theme
                     for selector in ("#dashboard-compose", "#dashboard-guide"):
                         app.query_one("#hosts", DataTable).focus()
@@ -427,6 +483,8 @@ with terminal_events():
                 self.assertEqual(hosts.get_row("luffy")[1].plain, "NAS")
                 self.assertIn("NAS [Primary]", str(app.query_one("#dashboard-address", Static).content))
                 for theme in ("graphite", "ivory"):
+                    # Keep the system appearance poll from changing palettes between cursor moves.
+                    app.theme_override = theme
                     app.theme = theme
                     await pilot.pause()
                     selected = Style.parse(hosts.get_row("goku")[1].spans[0].style)
@@ -434,6 +492,8 @@ with terminal_events():
                     self.assertIsNone(selected.bgcolor)
                     self.assertIsNone(selected.bold)
                     await pilot.press("down")
+                    self.assertEqual(app.theme, theme)
+                    self.assertEqual(app.device_name, "luffy")
                     unselected = Style.parse(hosts.get_row("goku")[1].spans[0].style)
                     self.assertNotEqual(selected.color, unselected.color)
                     self.assertIsNone(unselected.bgcolor)
@@ -570,7 +630,7 @@ with terminal_events():
                     await pilot.click("#dashboard-wizard")
                     components = app.query_one("#auto-components", SelectionList)
                     self.assertEqual(components.selected, [
-                        "ssh", "system", "docker", "bluetooth", "komodo", "goku",
+                        "ssh", "system", "docker", "bluetooth", "komodo",
                         "periphery", "pangolin", "docker-proxy", "monitoring-agents", "newt", "pangolin-routes", "verify",
                     ])
                     components.deselect("pangolin")
@@ -582,7 +642,8 @@ with terminal_events():
                         self.assertEqual(args[:2], ["auto-install", "lab"])
                         self.assertNotIn("pangolin", args)
                         self.assertNotIn("goku", args)
-                        self.assertTrue({"docker", "docker-auth", "goku-files", "goku-mounts"} <= set(args))
+                        self.assertTrue({"docker", "docker-auth", "periphery"} <= set(args))
+                        self.assertTrue({"goku-files", "goku-mounts", "--nfs-source", "--cifs-source"}.isdisjoint(args))
                         self.assertIn("--apply", args)
                         self.assertTrue(interactive)
                     await pilot.press("escape", "escape")
@@ -699,6 +760,10 @@ with terminal_events():
                 app.query_one("#command", Select).value = "docker-proxy"
                 await pilot.pause()
                 self.assertTrue(app.query_one("#apply", Button).display)
+                from onboardrr.tui import CUSTOM_SSH_KEY
+
+                app.query_one("#ssh-key", Select).value = CUSTOM_SSH_KEY
+                app.query_one("#public-key", Input).value = "/fixture.pub"
 
                 with patch.object(app, "launch") as launch:
                     await pilot.click("#apply")
@@ -707,7 +772,8 @@ with terminal_events():
                     launch.assert_not_called()
                     await pilot.click("#apply")
                     await pilot.click("#confirm")
-                    launch.assert_called_once_with(["komodo", "baseline", "lab", "--kind", "docker", "--apply"], False)
+                    launch.assert_called_once_with(["baseline", "lab", "--kind", "docker", "--public-key",
+                                                    "/fixture.pub", "--apply"], False)
 
     async def test_wifi_band_selection_is_passed_to_the_cli(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -796,7 +862,7 @@ with terminal_events():
                 await pilot.pause()
                 self.assertEqual(app.query_one("#command", Select).value, "prepare")
 
-    async def test_linux_prepare_has_a_working_default_and_validates_mount_inputs(self):
+    async def test_linux_prepare_and_local_storage_ignore_hidden_share_inputs(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "inventory.sqlite3"
             Inventory(database).add("lab", "lab.local", "operator", 22, PROFILE)
@@ -811,19 +877,16 @@ with terminal_events():
                     await pilot.click("#run")
                     launch.assert_called_once_with(["prepare", "lab", "--component", "system"], False)
                     launch.reset_mock()
-                    app.query_one("#command", Select).value = "goku"
-                    app.query_one("#nfs-source", Input).value = ""
+                    app.query_one("#command", Select).value = "verify-mounts"
                     await pilot.pause()
-                    await pilot.click("#run")
-                    self.assertIn("SMB and NFS", str(app.query_one("#form-error", Static).content))
-                    launch.assert_not_called()
+                    self.assertFalse(app.query_one("#nfs-source", Input).display)
+                    self.assertFalse(app.query_one("#cifs-source", Input).display)
                     app.query_one("#cifs-source", Input).value = "//goku/compose"
                     app.query_one("#nfs-source", Input).value = "goku:/export"
                     with patch.object(app, "selected_public_key", return_value="/fixture.pub"):
                         await pilot.click("#run")
                     launch.assert_called_once_with([
-                        "auto-install", "lab", "--select", "goku-files", "--select", "goku-mounts",
-                        "--public-key", "/fixture.pub", "--cifs-source", "//goku/compose", "--nfs-source", "goku:/export",
+                        "reconcile", "lab", "--through", "linux", "--public-key", "/fixture.pub",
                     ], False)
 
     async def test_periphery_paths_follow_the_device_and_skip_controller_mounts(self):
@@ -841,27 +904,24 @@ with terminal_events():
             with patch.dict(os.environ, settings):
                 async with app.run_test(size=(100, 32)) as pilot:
                     await pilot.press("enter")
-                    self.assertEqual(app.recommended, "goku")
-                    self.assertEqual(app.query_one("#nfs-source", Input).value, "nas.local:/onboardrr-fly")
-                    self.assertIn("~/.docker/compose/fly", str(app.query_one("#periphery-paths", Static).content))
-                    self.assertIn("/share/docker/komodo/data/fly", str(app.query_one("#periphery-paths", Static).content))
-                    await pilot.click("#other-steps", offset=(2, 1))
-                    app.query_one("#command", Select).value = "goku"
-                    await pilot.pause()
+                    self.assertEqual(app.recommended, "verify-mounts")
+                    self.assertFalse(app.query_one("#nfs-source", Input).display)
+                    self.assertFalse(app.query_one("#cifs-source", Input).display)
+                    self.assertIn("~/.docker/compose/compose.baseline.yml", str(app.query_one("#periphery-paths", Static).content))
+                    self.assertIn("fly_periphery_data", str(app.query_one("#periphery-paths", Static).content))
                     with (patch.object(app, "launch") as launch,
                           patch.object(app, "selected_public_key", return_value="/fixture.pub")):
                         await pilot.click("#run", offset=(2, 1))
                         launch.assert_called_once_with([
-                            "auto-install", "fly", "--select", "goku-files", "--select", "goku-mounts",
-                            "--public-key", "/fixture.pub", "--cifs-source", "//nas.local/compose",
-                            "--nfs-source", "nas.local:/onboardrr-fly",
+                            "reconcile", "fly", "--through", "linux", "--public-key", "/fixture.pub",
                         ], False)
                     app.query_one("#hosts", DataTable).move_cursor(row=1)
                     await pilot.pause()
-                    self.assertIn("~/.docker/compose/lab", str(app.query_one("#periphery-paths", Static).content))
-                    self.assertEqual(app.query_one("#nfs-source", Input).value, "nas.local:/onboardrr-lab")
+                    self.assertIn("lab_periphery_data", str(app.query_one("#periphery-paths", Static).content))
+                    self.assertNotIn("fly_periphery_data", str(app.query_one("#periphery-paths", Static).content))
+                    self.assertFalse(app.query_one("#nfs-source", Input).display)
 
-    async def test_failed_linux_check_suggests_preparation_and_prefills_mount_server(self):
+    async def test_failed_linux_check_suggests_local_docker_storage(self):
         with tempfile.TemporaryDirectory() as directory:
             database = Path(directory) / "inventory.sqlite3"
             Inventory(database).add("lab", None, "operator", 22, PROFILE)
@@ -873,6 +933,6 @@ with terminal_events():
             app = OnboardrrApp(database)
             with patch.dict(os.environ, {"ONBOARDRR_GOKU_MOUNT_HOST": "192.0.2.10"}):
                 async with app.run_test(size=(100, 32)):
-                    self.assertEqual(app.recommended, "goku")
-                    self.assertEqual(app.query_one("#cifs-source", Input).value, "//192.0.2.10/compose")
-                    self.assertEqual(app.query_one("#nfs-source", Input).value, "192.0.2.10:/onboardrr-lab")
+                    self.assertEqual(app.recommended, "verify-mounts")
+                    self.assertFalse(app.query_one("#nfs-source", Input).display)
+                    self.assertFalse(app.query_one("#cifs-source", Input).display)

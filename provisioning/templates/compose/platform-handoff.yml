@@ -1,0 +1,53 @@
+networks:
+  default:
+    external: true
+    name: ${HOSTNAME}
+
+services:
+  platform-handoff:
+    cap_drop:
+      - ALL
+    command:
+      - python3
+      - -B
+      - /controller/platform_handoff.py
+    healthcheck:
+      interval: 30s
+      retries: 3
+      test: [CMD, python3, -c, "import os,time; exit(time.time()-os.stat('/tmp/last-check').st_mtime > 480)"]
+      timeout: 5s
+    image: python:3.13-trixie@sha256:80f8a540be36b8fb1251fea043e42ce01539c45232e5d7b032d79f9b0dcb3efc
+    labels:
+      docker.stack: recovery
+      komodo.skip: ''
+      kuma.__docker: '"${HOSTNAME}", "${HOST_IP}"'
+      wud.display.name: platform-handoff
+      wud.watch: 'false'
+    mem_limit: 96m
+    network_mode: host
+    read_only: true
+    restart: always
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:nosuid,nodev,noexec,size=1m
+    user: 1000:1000
+    volumes:
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${HANDOFF_ROOT:?Set the verified handoff root}/controller
+        target: /controller
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${HANDOFF_ROOT:?Set the verified handoff root}/identity
+        target: /identity
+        type: bind
+      - bind:
+          create_host_path: false
+        read_only: true
+        source: ${HANDOFF_ROOT:?Set the verified handoff root}/controller/passwd
+        target: /etc/passwd
+        type: bind

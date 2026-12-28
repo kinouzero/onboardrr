@@ -7,7 +7,6 @@ import tomllib
 from datetime import datetime
 from pathlib import Path
 
-
 RENDERED = "/run/komodo-openbao/rendered"
 request = json.load(sys.stdin)
 docker = ["docker", "--host", "unix:///var/run/docker.sock"]
@@ -29,7 +28,7 @@ if len(containers) == 1:
         try:
             with path.open("rb") as stream:
                 config = tomllib.load(stream)
-            started = datetime.fromisoformat(core["State"]["StartedAt"].replace("Z", "+00:00")).timestamp()
+            started = datetime.fromisoformat(core["State"]["StartedAt"]).timestamp()
             ready = core["State"]["Running"] and started >= path.stat().st_mtime and (
                 config.get("secrets", {}).get(request["key"]) == request["address"]
             )

@@ -11,7 +11,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import UUID, uuid4
 
-
 ENGINES = {
     "postgres": ("postgresql", 5432, "POSTGRES_DB", ("POSTGRES_USER",), ("POSTGRES_PASSWORD",)),
     "postgres-documentdb": ("postgresql", 5432, "POSTGRES_DB", ("POSTGRES_USER",), ("POSTGRES_PASSWORD",)),
@@ -118,12 +117,15 @@ def discover(containers, agent):
     agent_networks = set((agent["NetworkSettings"].get("Networks") or {}).keys())
     for container in containers:
         name = container["Name"].lstrip("/")
-        if not NAME.fullmatch(name):
-            continue
         identifier = source_id(container, name)
         if identifier in known:
             ambiguous.add(identifier)
         known.add(identifier)
+        if not NAME.fullmatch(name):
+            # An unsupported rename does not prove that the Compose service disappeared.
+            skipped.append({"container": identifier if identifier != name else "(unknown)",
+                            "reason": "Unsupported container name"})
+            continue
         labels = container["Config"].get("Labels") or {}
         repository = image_repository(container)
         spec = ENGINES.get(repository.rsplit("/", 1)[-1])
@@ -211,14 +213,24 @@ def validate_state(state):
         ids.add(record["id"])
 
 
+def database_entries(document):
+    if isinstance(document, dict) and isinstance(entries := document.get("databases"), list):
+        if any(not isinstance(entry, dict) or not isinstance(entry.get("generated_id"), str) for entry in entries):
+            raise ValueError("Invalid Portabase agent database entry.")
+        return entries
+    raise ValueError("Invalid Portabase agent configuration.")
+
+
 def reconcile(document, state, targets, known):
-    if not isinstance(document, dict) or not isinstance(entries := document.get("databases"), list):
-        raise ValueError("Invalid Portabase agent configuration.")
-    if any(not isinstance(entry, dict) or not isinstance(entry.get("generated_id"), str) for entry in entries):
-        raise ValueError("Invalid Portabase agent database entry.")
+    entries = database_entries(document)
     existing = {entry["generated_id"]: entry for entry in entries}
     if len(existing) != len(entries):
         raise ValueError("Portabase database IDs must be unique.")
+    for record in state.values():
+        saved = existing.get(record["id"])
+        expected = (record["type"], record["name"].casefold(), record["database"])
+        if saved is not None and source_key(saved) != expected:
+            raise ValueError("A managed Portabase database identity changed. Review the agent configuration and inventory.")
     managed_ids = {record["id"] for record in state.values()}
     manual = {source_key(entry) for entry in entries if entry["generated_id"] not in managed_ids}
     added, updated, removed, skipped = [], [], [], []
@@ -256,7 +268,10 @@ def sync(request):
     if not ids:
         raise ValueError("No containers found on the local Docker engine.")
     containers = json.loads(docker("inspect", *ids))
-    if len(containers) != len(ids):
+    discovered = set(ids)
+    if (not isinstance(containers, list) or len(containers) != len(ids) or len(discovered) != len(ids)
+            or not all(isinstance(row, dict) and isinstance(row.get("Id"), str) for row in containers)
+            or {row["Id"] for row in containers} != discovered):
         raise ValueError("The Docker inventory changed during discovery. Retry the operation.")
     agents = [container for container in containers if image_repository(container).split("/")[-2:] == ["portabase", "agent"]
               and container["State"]["Running"]]
@@ -266,13 +281,16 @@ def sync(request):
     key = environment(agent).get("EDGE_KEY", "").strip()
     try:
         identity = json.loads(key if key.startswith("{") else b64decode(key, validate=True))
-        agent_id = str(UUID(identity["agentId"]))
         dashboard = identity["serverUrl"]
-        if not isinstance(dashboard, str):
+        if not isinstance(identity["agentId"], str) or not isinstance(dashboard, str) or not dashboard.strip():
             raise ValueError
+        agent_id = str(UUID(identity["agentId"]))
     except (KeyError, TypeError, ValueError):
         raise ValueError("The Portabase agent has an invalid Edge Key.") from None
 
+    expected = request.get("expected")
+    if expected and expected != {"agent_id": agent_id, "origin": dashboard}:
+        raise ValueError("The Portabase agent or its dashboard changed during synchronization.")
     config, index = agent_paths(agent)
     document = read_json(config, {"databases": []})
     state = read_json(index, {})
@@ -300,13 +318,22 @@ def sync(request):
     if state != previous_state:
         write_json(index, state)
     if changed:
-        write_json(config, document)
+        try:
+            write_json(config, document)
+        except OSError:
+            if state != previous_state and read_json(index, None) == state:
+                write_json(index, previous_state)
+            raise
         try:
             docker("restart", agent["Id"])
             if docker("inspect", "--format", "{{.State.Running}}", agent["Id"]).strip() != "true":
                 raise ValueError("The Portabase agent stopped after restart.")
         except (OSError, ValueError, subprocess.SubprocessError):
+            if read_json(config, None) != document or read_json(index, {}) != state:
+                raise ValueError("Portabase files changed during restart. Review the configuration and inventory.") from None
             write_json(config, json.loads(previous))
+            if state != previous_state:
+                write_json(index, previous_state)
             try:
                 docker("restart", agent["Id"])
             except (OSError, subprocess.SubprocessError):

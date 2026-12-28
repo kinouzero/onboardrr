@@ -13,15 +13,14 @@ from .http_json import HttpStatusError, JsonService
 from .inventory import NAS_PROFILE
 from .secrets import configured_openbao, token_file
 from .storage import connect, device_lock, provisioning_lock
-
+from .validation import require_type
 
 COMPOSE_PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,127}")
 GFS_DEFAULTS = {"hourly": 0, "daily": 7, "weekly": 4, "monthly": 12, "yearly": 3}
 
 
 def uuid_string(value):
-    if not isinstance(value, str):
-        raise ValueError("Portabase returned an invalid resource ID.")
+    require_type(value, str, "Portabase returned an invalid resource ID.")
     return str(UUID(value))
 
 
@@ -44,9 +43,19 @@ class Portabase:
     def resource(self, method, path, data=None):
         result = self.request(method, path, data)
         row = result.get("data") if isinstance(result, dict) else None
-        if not isinstance(row, dict):
-            raise ValueError("Portabase returned an invalid resource.")
-        return row
+        return require_type(row, dict, "Portabase returned an invalid resource.")
+
+
+def dashboard_identity(origin):
+    if not isinstance(origin, str) or not origin or any(ord(char) <= 32 for char in origin):
+        raise ValueError("Provide a valid Portabase HTTPS origin.")
+    try:
+        service = JsonService("Portabase", origin)
+    except ValueError:
+        raise ValueError("Provide a valid Portabase HTTPS origin without a path or credentials.") from None
+    if service.port == 0:
+        raise ValueError("Invalid Portabase HTTPS port.")
+    return service.host, service.port or 443
 
 
 def configured_portabase(origin, *, required=True):
@@ -54,21 +63,22 @@ def configured_portabase(origin, *, required=True):
     token_path = os.environ.get("ONBOARDRR_PORTABASE_API_TOKEN_FILE")
     if not token and token_path:
         token = token_file(Path(token_path).expanduser(), service="Portabase")
-    if not token:
+    if not token or not origin:
         bao = configured_openbao(mount="services")
-        if bao is None:
-            if not required:
-                return None
-            raise ValueError("Configure an API token for Portabase project assignment or backup cleanup.")
-        try:
-            fields, _ = bao.fields_with_version("portabase/onboardrr", "api_token")
-        except HttpStatusError as error:
-            if not required and error.status in {403, 404}:
-                return None
-            if error.status != 404:
-                raise
-            raise ValueError("Store the Portabase API token in services/portabase/onboardrr.") from None
-        token = fields.get("api_token")
+        if bao is not None:
+            try:
+                fields, _ = bao.fields_with_version("portabase/onboardrr", "api_token", "url")
+            except HttpStatusError as error:
+                if error.status != 404 and not (error.status == 403 and not required and not token):
+                    raise
+            else:
+                token = token or fields.get("api_token")
+                origin = origin or fields.get("url")
+    if not token and not required:
+        return None
+    if not origin:
+        raise ValueError("Set portabase_url on the controller or url in services/portabase/onboardrr.")
+    dashboard_identity(origin)
     if not isinstance(token, str) or not token or not all(33 <= ord(char) <= 126 for char in token):
         raise ValueError("Provide a valid Portabase API token.")
     return Portabase(origin, token)
@@ -86,11 +96,13 @@ def dashboard_sources(database, device):
         return sources
 
 
-def agent_report(client, nas, sources, *, apply=False):
-    payload = json.dumps({"apply": apply, "dashboard_sources": sources}).encode()
+def agent_report(client, nas, sources, *, apply=False, expected=None):
+    payload = json.dumps({"apply": apply, "dashboard_sources": sources, "expected": expected}).encode()
     report = json.loads(ssh.script(client, "portabase_sync.py", payload, entware=nas, timeout=130))
     if report.get("error"):
         raise ValueError(report["error"])
+    if expected and any(report.get(key) != value for key, value in expected.items()):
+        raise ValueError("The Portabase agent or its dashboard changed during synchronization.")
     return report
 
 
@@ -282,8 +294,13 @@ def catalog_actions(api, report, *, project, purge, apply, policy_project=None):
                 continue
             path = f"/databases/{uuid_string(row['id'])}/backup"
             backups = api.rows(path)
-            if any(backup.get("status") in {"waiting", "ongoing"} for backup in backups):
+            statuses = {value.strip().lower() if isinstance(value, str) else None
+                        for value in (backup.get("status") for backup in backups)}
+            if statuses & {"waiting", "ongoing"}:
                 busy.append(source)
+                continue
+            if not statuses <= {"success", "failed"}:
+                unavailable.append(source)
                 continue
             for backup_id in [uuid_string(backup["id"]) for backup in backups]:
                 if apply:
@@ -313,17 +330,19 @@ def sync(database, device, public_key, known_hosts, *, apply, purge, project=Non
         with ssh.connect(device, known_hosts.expanduser(), key=identity) as client:
             report = agent_report(client, nas, sources)
             requires_api = purge or bool(project)
-            api = (configured_portabase(os.environ.get("ONBOARDRR_PORTABASE_URL") or report["origin"],
-                                        required=requires_api)
+            api = (configured_portabase(os.environ.get("ONBOARDRR_PORTABASE_URL"), required=requires_api)
                    if requires_api or report["project_hints"] else None)
+            if api and dashboard_identity(report.get("origin")) != (api.service.host, api.service.port or 443):
+                raise ValueError("The agent dashboard differs from the trusted Portabase origin.")
+            expected = {"agent_id": uuid_string(report["agent_id"]), "origin": report["origin"]}
             if apply:
                 if project:
                     api.request("GET", f"/projects/{project}")
                 if purge:
                     api.rows("/databases")
-                report = agent_report(client, nas, sources, apply=True)
+                report = agent_report(client, nas, sources, apply=True, expected=expected)
             if apply and purge and report["retired"]:
-                current = agent_report(client, nas, sources)
+                current = agent_report(client, nas, sources, expected=expected)
                 if (current["agent_id"] != report["agent_id"] or
                         any(current["retired"].get(source) != identifier for source, identifier in report["retired"].items())):
                     raise ValueError("A retired source or its agent changed before backup cleanup. Run another preview.")

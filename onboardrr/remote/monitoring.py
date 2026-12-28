@@ -17,7 +17,6 @@ from pathlib import Path
 
 import yaml
 
-
 NAME = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 LAN = tuple(ipaddress.IPv4Network(block) for block in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"))
 PROMETHEUS_PATH = "/etc/prometheus/prometheus.yml"
@@ -35,12 +34,12 @@ def validate_target(name, addr, ports):
 
 
 def yaml_value(node, key):
-    if not isinstance(node, yaml.MappingNode):
-        raise ValueError("Unsupported monitoring YAML format.")
-    values = [value for name, value in node.value if isinstance(name, yaml.ScalarNode) and name.value == key]
-    if len(values) > 1:
-        raise ValueError(f"Duplicate monitoring YAML field {key}.")
-    return values[0] if values else None
+    if isinstance(node, yaml.MappingNode):
+        values = [value for name, value in node.value if isinstance(name, yaml.ScalarNode) and name.value == key]
+        if len(values) > 1:
+            raise ValueError(f"Duplicate monitoring YAML field {key}.")
+        return values[0] if values else None
+    raise ValueError("Unsupported monitoring YAML format.")
 
 
 def insert_yaml(text, block, new_lines):
@@ -61,14 +60,19 @@ def yaml_content_end(node):
     return max(yaml_content_end(value) for value in node.value)
 
 
-def prometheus_source(text, name, target, *, remove=False):
+def parse_prometheus(text):
     document = yaml.compose(text, Loader=yaml.SafeLoader)
     jobs = yaml_value(document, "scrape_configs")
-    if not isinstance(jobs, yaml.SequenceNode):
-        raise ValueError("Prometheus requires a block-form scrape_configs list.")
-    current = yaml.safe_load(text)
-    if not all(isinstance(job, dict) for job in current["scrape_configs"]):
-        raise ValueError("Prometheus scrape jobs must be mappings.")
+    if isinstance(jobs, yaml.SequenceNode):
+        current = yaml.safe_load(text)
+        if not all(isinstance(job, dict) for job in current["scrape_configs"]):
+            raise ValueError("Prometheus scrape jobs must be mappings.")
+        return document, jobs, current
+    raise ValueError("Prometheus requires a block-form scrape_configs list.")
+
+
+def prometheus_source(text, name, target, *, remove=False):
+    document, jobs, current = parse_prometheus(text)
     matches = [job for job in current["scrape_configs"] if job.get("job_name") == name]
     job = {"job_name": name, "static_configs": [{"targets": [target]}]}
     if remove:
@@ -81,8 +85,8 @@ def prometheus_source(text, name, target, *, remove=False):
         start = text.rfind("\n", 0, item.start_mark.index) + 1
         newline = text.find("\n", yaml_content_end(item))
         end = len(text) if newline < 0 else newline + 1
-        remaining = current["scrape_configs"]
-        remaining.pop(index)
+        remaining = current["scrape_configs"][:index] + current["scrape_configs"][index + 1:]
+        current["scrape_configs"] = remaining
         if not remaining:
             start = jobs.start_mark.index
             desired = text[:start] + "[]\n" + text[end:]
@@ -92,9 +96,12 @@ def prometheus_source(text, name, target, *, remove=False):
             raise ValueError("Prometheus YAML failed the preservation check.")
         return desired
     if matches:
-        if len(matches) != 1 or not any(
-            target in group.get("targets", []) for group in matches[0].get("static_configs", [])
+        groups = matches[0].get("static_configs")
+        if not isinstance(groups, list) or not all(
+            isinstance(group, dict) and isinstance(group.get("targets"), list) for group in groups
         ):
+            raise ValueError("The existing Prometheus job requires static groups with lists of targets.")
+        if len(matches) != 1 or not any(target in group["targets"] for group in groups):
             raise ValueError("An existing Prometheus job uses this name with different targets.")
         return text
     lines = yaml.safe_dump([job], sort_keys=False).splitlines()
@@ -196,6 +203,11 @@ def edit_prometheus(container, name, target, original, desired, *, present=True)
                    data=desired.encode())
             reload_prometheus(container, name, target, present=present)
         except ValueError:
+            current = docker("exec", container, "cat", PROMETHEUS_PATH)
+            if current == original.encode():
+                raise
+            if current != desired.encode():
+                raise ValueError("The Prometheus configuration changed concurrently. Review it before retrying.") from None
             docker("exec", "-i", "-u", "0", container, "sh", "-c", 'cat > "$1"', "sh", PROMETHEUS_PATH,
                    data=original.encode())
             reload_prometheus(container, name, target, present=not present)

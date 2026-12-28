@@ -23,7 +23,7 @@ def update_nfs_client(storage, name, kind, previous, address):
 
     def execute(remote, password=""):
         return subprocess.run([*ssh, remote], input=password, capture_output=True, text=True,
-                              timeout=55, env=system_environment())
+                              timeout=55, env=system_environment(), check=False)
 
     try:
         result = execute('if [ "$(id -u)" = 0 ]; then exec ' + command

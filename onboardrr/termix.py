@@ -8,7 +8,7 @@ from .http_json import HttpStatusError, JsonService
 from .inventory import NAS_PROFILE, PROFILE, SERVER_PROFILE, normalize_host
 from .secrets import configured_openbao, stored_host_ipv4
 from .storage import device_lock
-
+from .validation import require_type
 
 HOSTS = "/host/db/host"
 PROFILE_TAGS = {PROFILE: "rpi", SERVER_PROFILE: "server", NAS_PROFILE: "nas"}
@@ -91,8 +91,7 @@ class Termix:
             if error.status == 403:
                 return None
             raise
-        if not isinstance(credential, dict):
-            raise ValueError("Termix did not return credential metadata.")
+        require_type(credential, dict, "Termix did not return credential metadata.")
         return credential.get("username")
 
 
@@ -116,7 +115,14 @@ def host_settings_match(host, payload):
 
 
 def plugin_changes(host):
-    installed = host.get("pluginSettings") or {}
+    installed = host.get("pluginSettings")
+    if installed is None:
+        installed = {}
+    if not isinstance(installed, dict) or any(
+        installed.get(plugin) is not None and not isinstance(installed[plugin], dict)
+        for plugin in HOST_PLUGIN_SETTINGS
+    ):
+        raise ValueError("Termix returned invalid host plugin settings.")
     return {
         plugin: changes
         for plugin, desired in HOST_PLUGIN_SETTINGS.items()
@@ -131,9 +137,18 @@ def register(database, device, termix, *, apply, remove=False, address=None):
     display_name = f"{operator}@{name}"
     marker = f"Onboardrr device {device['id']}"
     report = {"device": name}
+
+    def managed(entry):
+        if entry.get("notes") != marker:
+            return False
+        shared = entry.get("isShared", False)
+        if shared is not True and shared is not False:
+            raise ValueError("Termix returned an invalid host sharing flag.")
+        return not shared
+
     with device_lock(database, device):
         hosts = termix.hosts()
-        owned = [host for host in hosts if host.get("notes") == marker and host.get("isShared") is not True]
+        owned = [host for host in hosts if managed(host)]
         if len(owned) > 1:
             raise ValueError("Multiple Termix hosts match this Onboardrr registration.")
         existing = next(iter(owned), None)
@@ -190,8 +205,7 @@ def register(database, device, termix, *, apply, remove=False, address=None):
             return {**report, "status": "preview", "action": "update" if existing else "create", "tags": tags}
 
         def read_saved():
-            saved = [entry for entry in termix.hosts() if entry.get("notes") == marker
-                     and entry.get("isShared") is not True]
+            saved = [entry for entry in termix.hosts() if managed(entry)]
             if len(saved) != 1:
                 raise ValueError("Could not verify the Termix host registration.")
             entry = saved[0]
